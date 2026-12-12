@@ -1,0 +1,299 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use clap_complete::Shell;
+use tv_core::models::AgentMode;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tv",
+    version,
+    about = "TechVerse agent: model-agnostic engineering agent harness",
+    long_about = "A local-first agent harness with provider routing, bounded context, tools, skills, memory and ecosystem adapters. Rust owns the runtime; models are replaceable."
+)]
+pub struct Cli {
+    /// Override the global configuration file.
+    #[arg(long, global = true, env = "TV_CONFIG")]
+    pub config: Option<PathBuf>,
+    /// Machine-readable output where supported.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Disable ANSI styling.
+    #[arg(long, global = true)]
+    pub no_color: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create configuration and local data directories.
+    Init {
+        /// Replace an existing configuration with defaults.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Diagnose configuration, storage, providers, models and integrations.
+    Doctor,
+    /// Show the current local intelligence status.
+    Status,
+    /// Manage model providers.
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
+    /// Manage the model registry.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+    /// Inspect agent profiles.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Run an engineering task autonomously.
+    Run(RunArgs),
+    /// Produce a read-only implementation plan.
+    Plan(RunArgs),
+    /// Interactive multi-turn session.
+    Chat(ChatArgs),
+    /// Manage portable SKILL.md skills.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
+    /// Manage MCP servers.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+    /// Inspect and write local memory.
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
+    /// Inspect Replay recordings.
+    Replay {
+        #[command(subcommand)]
+        command: ReplayCommand,
+    },
+    /// Inspect or edit configuration.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Start the local API used by editor integrations.
+    Serve {
+        /// Permit workspace writes and shell tools through the API.
+        #[arg(long)]
+        allow_writes: bool,
+    },
+    /// Open the terminal dashboard.
+    Tui,
+    /// Generate shell completions.
+    Completions { shell: Shell },
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct RunArgs {
+    /// Task description. Multiple words are joined. Omit with --resume to
+    /// continue the session's previous user task.
+    #[arg(trailing_var_arg = true)]
+    pub task: Vec<String>,
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Approve write and shell actions without prompting. Use deliberately.
+    #[arg(long)]
+    pub yes: bool,
+    /// Verification command to run after completion. Repeatable.
+    #[arg(long = "verify")]
+    pub verify: Vec<String>,
+    #[arg(long)]
+    pub max_steps: Option<u32>,
+    /// Resume a persisted session id.
+    #[arg(long)]
+    pub resume: Option<String>,
+    /// Use a specific session id.
+    #[arg(long)]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct ChatArgs {
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub yes: bool,
+    #[arg(long)]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum ModeArg {
+    Direct,
+    Plan,
+    Autonomous,
+    Review,
+    Research,
+    LocalEfficient,
+    SpecDriven,
+}
+
+impl From<ModeArg> for AgentMode {
+    fn from(value: ModeArg) -> Self {
+        match value {
+            ModeArg::Direct => AgentMode::Direct,
+            ModeArg::Plan => AgentMode::Plan,
+            ModeArg::Autonomous => AgentMode::Autonomous,
+            ModeArg::Review => AgentMode::Review,
+            ModeArg::Research => AgentMode::Research,
+            ModeArg::LocalEfficient => AgentMode::LocalEfficient,
+            ModeArg::SpecDriven => AgentMode::SpecDriven,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProviderCommand {
+    /// List configured providers and presets.
+    List,
+    /// Add a provider from a preset or a custom endpoint.
+    Add {
+        /// Preset id, for example openai, anthropic, openrouter, ollama.
+        preset: Option<String>,
+        /// Configuration name when adding a custom endpoint.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, value_parser = ["openai", "anthropic", "ollama", "custom"])]
+        kind: Option<String>,
+        #[arg(long)]
+        api_key_env: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Add a model id without discovery.
+        #[arg(long)]
+        model: Option<String>,
+        /// Do not attempt model discovery.
+        #[arg(long)]
+        no_discover: bool,
+    },
+    /// Test connectivity and model listing.
+    Test { name: String },
+    /// Discover models for one provider.
+    Models { name: String },
+    /// Remove a provider from configuration.
+    Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelCommand {
+    List,
+    /// Discover models from all enabled providers and merge them into config.
+    Discover,
+    Inspect {
+        key: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    List,
+    Inspect { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCommand {
+    List,
+    /// Install a local skill directory or SKILL.md file.
+    Install {
+        source: PathBuf,
+    },
+    Remove {
+        name: String,
+    },
+    Inspect {
+        name: String,
+    },
+    /// Validate a local skill file without installing it.
+    Validate {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    List,
+    Add {
+        name: String,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        #[arg(long)]
+        url: Option<String>,
+    },
+    Remove {
+        name: String,
+    },
+    Test {
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommand {
+    Search {
+        query: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    Add {
+        content: String,
+        #[arg(long, default_value = "note")]
+        kind: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        tags: Option<String>,
+    },
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReplayCommand {
+    /// List recordings from the local Replay collector.
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Inspect {
+        id: String,
+    },
+    /// List local fallback recordings written by tv.
+    Local,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    Show,
+    Validate,
+    Explain,
+    Set { key: String, value: String },
+}

@@ -1,0 +1,8 @@
+# Copy to <workspace>/.tv.toml to override global configuration.
+[execution]
+verification_commands = ["cargo test"]
+approval = "ask"
+
+[security]
+permission = "workspace-write"
+denied_commands = ["rm", "del", "format", "shutdown"]

@@ -1,0 +1,162 @@
+# CLI reference
+
+Every command supports `--help`. Global flags: `--config <path>`, `--json`,
+`--no-color`.
+
+## Setup and health
+
+```bash
+tv init
+tv doctor
+tv status
+tv tui
+```
+
+`tv` with no subcommand opens the TUI when attached to a terminal; otherwise it
+prints a status dashboard. `tv tui` is explicit. The TUI is read-only.
+
+## Providers
+
+```bash
+tv provider list
+tv provider add openai
+tv provider add anthropic
+tv provider add openrouter
+tv provider add ollama
+tv provider add custom --name gateway --base-url http://127.0.0.1:9000/v1
+tv provider add openai --api-key 'sk-...'
+tv provider test openai
+tv provider models openai
+tv provider remove openai
+```
+
+`add` attempts model discovery and persists discovered models. Use
+`--no-discover` or `--model <id>` for manual control.
+
+## Models
+
+```bash
+tv model list
+tv model discover
+tv model inspect openai/gpt-5-codex
+```
+
+## Agents
+
+```bash
+tv agent list
+tv agent inspect engineer
+```
+
+Profiles are defined in configuration; they are not separate processes.
+
+## Run and plan
+
+```bash
+tv run [options] "task description"
+tv run --profile engineer --mode autonomous --workspace PATH "task"
+# Put flags before the task: the task is a trailing argument vector.
+tv run "task" --yes                 # explicit non-interactive approval
+tv run "task" --verify "cargo test" --verify "cargo clippy"
+tv run --resume <session-id>        # continue with the session's last user task
+tv run "task" --session <id>        # explicit session id
+tv plan "task"                      # read-only plan mode
+```
+
+Exit codes: `0` completed, `1` failed/verification failed/budget exceeded,
+`2` CLI usage error (from clap).
+
+`--json` prints the full `RunReport`, including model, usage, context stats,
+verification results and status.
+
+## Chat
+
+```bash
+tv chat [--profile engineer] [--workspace PATH] [--session ID] [--yes]
+```
+
+`/exit`, `/quit`, `/help`.
+
+## Skills
+
+```bash
+tv skill list
+tv skill install ./skills/rust-verification
+tv skill remove rust-verification
+tv skill inspect rust-verification
+tv skill validate ./path/SKILL.md
+```
+
+Installation is local-only in this version. Remote registry/version pinning is a
+roadmap item.
+
+## MCP
+
+```bash
+tv mcp list
+tv mcp add filesystem --command npx --arg -y --arg @modelcontextprotocol/server-filesystem --arg .
+tv mcp add remote --url http://127.0.0.1:9001/mcp
+tv mcp test filesystem
+tv mcp remove filesystem
+```
+
+`test` performs a real `initialize` + `tools/list` handshake. The agent runtime
+also connects enabled servers at startup and exposes their tools as
+`mcp__<server>__<tool>`.
+
+## Memory
+
+```bash
+tv memory search "focused tests"
+tv memory search "wal" --project demo --limit 5
+tv memory add "Use WAL for local state" --kind decision --project demo --tags storage,sqlite
+tv memory list
+tv memory delete <id>
+```
+
+Memory is local SQLite with FTS5. It is retrieved into context only while it fits
+the token budget.
+
+## Replay
+
+```bash
+tv replay list
+tv replay inspect <recording-id>
+tv replay local
+```
+
+`list`/`inspect` use the collector when available; `local` lists JSONL fallback
+recordings written by `tv`.
+
+## Configuration
+
+```bash
+tv config show
+tv config validate
+tv config explain
+tv config set context.max_context 16000
+```
+
+## API server
+
+```bash
+tv serve                 # read-only by default
+tv serve --allow-writes  # explicit writes; set TV_SERVER_TOKEN
+```
+
+Endpoints are documented in [agent-protocol.md](agent-protocol.md).
+
+## Completions
+
+```bash
+tv completions powershell
+tv completions bash
+tv completions zsh
+tv completions fish
+```
+
+## Diagnostics behavior
+
+`tv doctor` checks configuration, local database, credentials, enabled providers,
+model count and integration binaries. It does not make network calls. A
+missing optional integration is reported as unavailable, not as success.

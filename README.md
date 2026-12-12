@@ -1,0 +1,411 @@
+# TechVerse Agent
+
+**A model-agnostic, local-first engineering agent harness.** Rust owns the runtime:
+provider routing, bounded context, tools, approvals, verification, memory and
+execution recording. The model is replaceable; the harness supplies the
+engineering discipline.
+
+```text
+tv run "add focused tests for the parser error path"
+tv plan "split the auth module without changing public behavior"
+tv provider add ollama && tv model discover
+```
+
+## Why this exists
+
+Most agent CLIs are a thin loop around one provider. This project treats the
+runtime as the product:
+
+- **Provider gateway** for OpenAI-compatible endpoints, Anthropic and Ollama,
+  with a broad preset catalog and explicit capability metadata.
+- **Task-aware model routing** and bounded escalation instead of hardcoding one
+  model.
+- **Token and context engine** that reserves output, trims history safely and
+  keeps tool-call/result pairs valid.
+- **Small-model mode** that decomposes work and limits tools instead of dumping
+  an entire repository into a prompt.
+- **Workspace policy** with path traversal protection, command allowlists,
+  risk classification and interactive approvals.
+- **Ecosystem adapters** for Vaulta, TRICS, Replay and the optional proprietary
+  TechVerse `tech-debt` engine, through their real JSON contracts.
+- **Evidence-based completion**: tool results and optional verification
+  commands are recorded; the harness does not trust a model's claim that a test
+  passed.
+
+## Status
+
+| Area | State | Evidence |
+|---|---|---|
+| Cargo workspace, core contracts, config, credentials | Implemented | `cargo test --workspace` |
+| OpenAI-compatible provider, Anthropic, Ollama | Implemented | provider unit tests with a mock HTTP server |
+| Model discovery, registry, routing, escalation | Implemented | router tests + live provider discovery command |
+| Agent state loop, context budgets, tool loop | Implemented | end-to-end test with a mock model |
+| Workspace tools (read/list/search/write/run/git) | Implemented | tool tests |
+| Approval policy and path safety | Implemented | policy/tool tests |
+| Skills (`SKILL.md` frontmatter, lazy load) | Implemented | skill parser/selection test |
+| MCP stdio + HTTP (initialize, tools/list, tools/call) | Implemented | HTTP MCP integration test |
+| Vaulta adapter (read-only search/show/list) | Implemented | contract parsing test |
+| TRICS adapter (status/editor/search/impact) | Implemented | contract parsing test |
+| Replay adapter (event ingest + local fallback) | Implemented | HTTP ingest test |
+| TechVerse `tech-debt` adapter | Implemented, optional | JSON contract parsing test |
+| CLI (`init`, `doctor`, `run`, `plan`, `chat`, providers, models, skills, MCP, memory, replay, config, serve) | Implemented | CLI offline smoke test |
+| Local HTTP API for editors | Implemented | server health test |
+| Read-only Ratatui dashboard | Implemented | `cargo check`; terminal UI not automated |
+| VS Code thin client | Implemented (plain JS) | static extension; no marketplace package |
+| Streaming runtime, embeddings, eval/benchmarks, prompt caching | Not implemented | roadmap |
+
+Nothing in the repository is a mock success response. Unavailable integrations
+fail explicitly and are reported as unavailable.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  CLI[tv CLI + TUI] --> RT[Agent runtime]
+  API[Local HTTP API] --> RT
+  VSC[VS Code thin client] --> API
+  RT --> CORE[Core contracts/config/policy]
+  RT --> ROUTER[Model router + token engine]
+  RT --> PROV[Provider gateway]
+  PROV --> OAI[OpenAI-compatible]
+  PROV --> ANT[Anthropic]
+  PROV --> OLL[Ollama]
+  RT --> TOOLS[Tools + approvals]
+  TOOLS --> FS[Workspace FS / git / commands]
+  TOOLS --> MCP[MCP stdio/HTTP]
+  TOOLS --> ECO[Vaulta / TRICS / TechVerse engine]
+  RT --> MEM[(SQLite memory, runs, sessions)]
+  RT --> REPLAY[Replay collector or local JSONL]
+  RT --> SKILLS[SKILL.md skills]
+```
+
+| Crate | Responsibility |
+|---|---|
+| `tv-core` | domain types, config, credentials, token/context engine, router, policy |
+| `tv-providers` | OpenAI-compatible, Anthropic, Ollama transports; preset catalog; registry |
+| `tv-memory` | SQLite memory, run/event/session persistence |
+| `tv-integrations` | process/HTTP adapters for the TechVerse ecosystem |
+| `tv-runtime` | agent loop, tools, skills, MCP, approvals, verification, recording |
+| `tv-server` | loopback JSON API for editor clients |
+| `tv-cli` | `tv` executable, read-only TUI, setup and diagnostics |
+
+## Install
+
+Requires stable Rust (the workspace declares Rust 1.85+).
+
+```bash
+git clone https://github.com/ademrejeb/techverse-agent.git
+cd techverse-agent
+cargo build --release
+# add target/release to PATH, or:
+cargo install --path crates/tv-cli
+```
+
+Windows PowerShell:
+
+```powershell
+cargo build --release
+$env:PATH = "$PWD\target\release;$env:PATH"
+tv init
+```
+
+Linux/macOS:
+
+```bash
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+tv init
+```
+
+`tv init` creates the global config and local data directories. On Windows the
+default location is under `%APPDATA%`/`%LOCALAPPDATA%`; on Unix it follows the
+platform project-directory conventions. Override everything with `TV_HOME` or
+`--config`.
+
+## First run: local Ollama
+
+```bash
+ollama serve
+ollama pull qwen2.5-coder:7b
+
+tv provider add ollama
+tv model discover
+tv model list
+tv run "read README.md and summarize the architecture" --profile engineer
+```
+
+`tv` automatically discovers models when the registry is empty, but explicit
+discovery makes the result visible and persists capability metadata.
+
+## First run: cloud provider
+
+Use an environment variable (recommended for automation):
+
+```bash
+export OPENAI_API_KEY=...
+tv provider add openai
+tv model discover
+tv run "fix the failing parser test" --profile debugger
+```
+
+Or store the key encrypted locally:
+
+```bash
+export TV_MASTER_KEY='a long passphrase you keep in a secret manager'
+tv provider add openai --api-key 'sk-...'
+```
+
+Credentials are encrypted with Argon2id-derived keys and XChaCha20-Poly1305.
+The master passphrase is never written to disk. Without it, use environment
+variables. See [docs/security.md](docs/security.md).
+
+Other examples:
+
+```bash
+tv provider add anthropic
+tv provider add openrouter
+tv provider add lmstudio --base-url http://127.0.0.1:1234/v1
+tv provider add custom --name my-gateway --base-url http://127.0.0.1:9000/v1
+```
+
+## Core workflows
+
+### Autonomous run
+
+```bash
+tv run "add a regression test for the empty-input path" --workspace . --profile tester --verify "cargo test"
+```
+
+Writes and shell commands require approval unless `--yes` is passed. Plan and
+review modes are always read-only.
+
+### Read-only plan
+
+```bash
+tv plan "introduce a provider-independent sync layer"
+```
+
+### Interactive session
+
+```bash
+tv chat --profile engineer
+```
+
+### Inspect and diagnose
+
+```bash
+tv status
+tv doctor
+tv --json status
+tv agent list
+tv agent inspect security
+```
+
+### Dashboard
+
+```bash
+tv tui      # read-only Ratatui dashboard
+tv          # opens the TUI in an interactive terminal, otherwise prints status
+```
+
+## Providers and routing
+
+The provider contract exposes chat, tools, model listing and capability
+metadata. Native transports exist for OpenAI-compatible APIs, Anthropic and
+Ollama. The preset catalog covers major cloud and local endpoints; a preset is a
+starting point, not a claim that every model supports every feature.
+
+Routing strategies: `cheapest-capable`, `fastest-capable`, `highest-quality`,
+`local-first`, `cloud-first`, `privacy-first`, `balanced`, `custom`.
+
+Configure a profile model explicitly:
+
+```toml
+[profiles.engineer]
+model = "openai/gpt-5-codex"
+planner_model = "anthropic/claude-sonnet-4-5"
+```
+
+See [docs/providers.md](docs/providers.md) and
+[docs/configuration.md](docs/configuration.md).
+
+## Context and local models
+
+Every run has a token budget. The context engine:
+
+1. Counts system, task, tool definitions, memory and history.
+2. Reserves output tokens.
+3. Includes memories only while they fit.
+4. Trims oldest history.
+5. Normalizes assistant tool-call groups so orphan tool results never reach the
+   provider.
+
+`local-efficient` mode adds short-step instructions and limits tool expansion.
+`tv provider add ollama` plus a modest local model is a supported path. The
+harness does **not** claim a local model becomes frontier-class; it makes the
+model's task smaller and verifies the result.
+
+## Tools and safety
+
+Built-in tools: `read_file`, `list_dir`, `search_text`, `write_file`,
+`run_command`, `git_status`, `git_diff`, `load_skill`, `vaulta_search`,
+`trics_status`, `trics_search`, `trics_impact`, `techverse_analyze`,
+`replay_status`, plus MCP-discovered tools.
+
+- All filesystem paths are resolved inside the workspace; `..` and symlink
+  escapes are rejected.
+- Commands are executed as an executable plus an argument array, never through
+  shell interpolation.
+- `run_command` is checked against `allowed_commands` and `denied_commands`.
+- Writes and commands require approval by default. `--yes` is deliberate
+  non-interactive approval.
+- Plan/review/research modes are read-only.
+- Tool results and recorded events are redacted for common credential patterns.
+
+This is a policy layer, not an OS sandbox. See [docs/security.md](docs/security.md).
+
+## Skills
+
+Skills are portable `SKILL.md` directories with YAML frontmatter:
+
+```markdown
+---
+name: rust-verification
+description: Verify Rust changes with focused tests and clippy.
+tags: [rust, testing]
+---
+
+Run the narrowest relevant test first...
+```
+
+```bash
+tv skill install ./skills/rust-verification
+tv skill list
+tv skill inspect rust-verification
+tv skill validate ./path/SKILL.md
+```
+
+Only descriptions are loaded initially. Full bodies are included for relevant
+skills or retrieved by the model with `load_skill`. Skills are untrusted input;
+they cannot override the security policy.
+
+## MCP
+
+```bash
+tv mcp add filesystem --command npx --arg -y --arg @modelcontextprotocol/server-filesystem --arg .
+tv mcp test filesystem
+tv mcp add remote --url http://127.0.0.1:9001/mcp
+```
+
+The runtime performs the MCP `initialize` handshake, lists tools and exposes
+them as `mcp__<server>__<tool>`. MCP tools require approval by default. HTTP
+OAuth flows are not implemented; configure headers manually and protect tokens
+outside the repository.
+
+## Ecosystem integration
+
+The harness integrates existing TechVerse projects through their contracts,
+not by duplicating them:
+
+- **Vaulta** — read-only command search/show/list (`vaulta --json ...`).
+- **TRICS** — read-only status, Atlas search/impact, editor diagnostics
+  (`trics --format json ...`).
+- **Replay** — agent execution events sent to the local collector
+  (`POST /api/v1/ingest`) with a local JSONL fallback.
+- **TechVerse `tech-debt` engine** — optional external binary, consumed through
+  its JSON output.
+
+The TechVerse Rust analysis engine is **proprietary**. This project does not
+vendor or re-license it. Use it from its own repository/build if you own it; for
+an open-source distribution, TRICS is the MIT-licensed analysis path. The
+adapter boundary is documented in [docs/ecosystem-audit.md](docs/ecosystem-audit.md).
+
+Enable adapters:
+
+```toml
+[integrations.vaulta]
+enabled = true
+command = "vaulta"
+
+[integrations.trics]
+enabled = true
+command = "trics"
+
+[integrations.techverse_engine]
+enabled = false
+command = "tech-debt"
+
+[integrations.replay]
+enabled = true
+base_url = "http://127.0.0.1:7432"
+token_env = "REPLAY_TOKEN"
+```
+
+## Editor API
+
+```bash
+tv serve                 # loopback, read-only by default
+tv serve --allow-writes  # explicit; token recommended
+```
+
+Endpoints: `GET /health`, `GET /v1/status`, `GET /v1/models`, `GET /v1/agents`,
+`GET /v1/runs`, `POST /v1/run`. Set `TV_SERVER_TOKEN` and send
+`Authorization: Bearer <token>` or `x-tv-token`. See
+[docs/agent-protocol.md](docs/agent-protocol.md) and
+[extensions/vscode](extensions/vscode).
+
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features
+cargo test --workspace
+cargo build --release
+```
+
+The test suite uses temporary homes/databases and mock HTTP servers. It never
+touches a real shell profile or the user's Vaulta/TRICS/Replay data.
+
+More docs:
+
+- [docs/architecture.md](docs/architecture.md)
+- [docs/ecosystem-audit.md](docs/ecosystem-audit.md)
+- [docs/cli-reference.md](docs/cli-reference.md)
+- [docs/configuration.md](docs/configuration.md)
+- [docs/providers.md](docs/providers.md)
+- [docs/security.md](docs/security.md)
+- [docs/integrations.md](docs/integrations.md)
+- [docs/research.md](docs/research.md)
+- [docs/performance.md](docs/performance.md)
+- [DEVELOPMENT.md](DEVELOPMENT.md)
+
+## Known limitations
+
+- The runtime is non-streaming; the OpenAI transport exposes SSE streaming but
+  the CLI does not yet consume it.
+- No embedding/vector semantic search; memory uses SQLite FTS5 plus exact search.
+- No prompt/KV cache orchestration, speculative decoding or hardware profiler.
+- No automated evaluation/benchmark suite yet; performance numbers are not
+  fabricated.
+- MCP supports stdio and basic HTTP JSON-RPC; OAuth and resumable HTTP sessions
+  are not implemented.
+- The VS Code extension is a thin terminal/JSON client, not a diagnostics
+  provider.
+- Policy enforcement is process-level; a real OS sandbox is not included.
+- Provider presets are compatibility hints. Capabilities and pricing must be
+  verified for the model you route to.
+
+## Roadmap
+
+1. Streaming runtime and resumable tool calls.
+2. Provider-native structured outputs and prompt-cache prefixes.
+3. Local hardware profiler and model-fit recommendations.
+4. Skill registry install/update with provenance and signature checks.
+5. Evaluation harness with recorded trajectories and regression gates.
+6. Optional OS sandbox (Windows Job Objects, Linux namespaces).
+7. Richer editor diagnostics backed by TRICS's editor protocol.
+8. Docker Lens summary in the TUI through TRICS's read-only contract.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

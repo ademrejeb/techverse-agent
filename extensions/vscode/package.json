@@ -1,0 +1,51 @@
+{
+  "name": "techverse-agent",
+  "displayName": "TechVerse Agent",
+  "description": "Thin VS Code client for the local TechVerse Rust agent harness",
+  "version": "0.1.0",
+  "publisher": "techverse",
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other", "Machine Learning"],
+  "activationEvents": [
+    "onCommand:tv.runTask",
+    "onCommand:tv.planTask",
+    "onCommand:tv.showStatus",
+    "onCommand:tv.doctor",
+    "onCommand:tv.showModels",
+    "onCommand:tv.openConfig",
+    "onCommand:tv.startServer"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "tv.runTask", "title": "TV: Run Agent Task" },
+      { "command": "tv.planTask", "title": "TV: Plan Task (Read-only)" },
+      { "command": "tv.showStatus", "title": "TV: Show Agent Status" },
+      { "command": "tv.doctor", "title": "TV: Doctor" },
+      { "command": "tv.showModels", "title": "TV: Show Models" },
+      { "command": "tv.openConfig", "title": "TV: Show Configuration" },
+      { "command": "tv.startServer", "title": "TV: Start Local API Server" }
+    ],
+    "configuration": {
+      "title": "TechVerse Agent",
+      "properties": {
+        "tv.executable": {
+          "type": "string",
+          "default": "tv",
+          "description": "Path to the tv executable."
+        },
+        "tv.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8787",
+          "description": "Local API base URL."
+        },
+        "tv.serverTokenEnv": {
+          "type": "string",
+          "default": "TV_SERVER_TOKEN",
+          "description": "Environment variable holding the local API token."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+.env
+.env.*
+!.env.example
+.tv/
+*.db
+*.db-shm
+*.db-wal
+credentials.enc
+recordings/
+data/
+.vscode-test/
+node_modules/
+*.vsix

@@ -1,0 +1,39 @@
+[package]
+name = "tv-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tv"
+path = "src/main.rs"
+
+[dependencies]
+tv-core = { path = "../tv-core" }
+tv-providers = { path = "../tv-providers" }
+tv-memory = { path = "../tv-memory" }
+tv-integrations = { path = "../tv-integrations" }
+tv-runtime = { path = "../tv-runtime" }
+tv-server = { path = "../tv-server" }
+anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+
+async-trait.workspace = true
+
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

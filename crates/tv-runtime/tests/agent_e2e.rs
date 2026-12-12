@@ -1,0 +1,122 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use axum::{routing::post, Json, Router};
+use serde_json::{json, Value};
+
+use tv_core::config::{ApprovalMode, Config, ModelConfig, ProviderConfig};
+use tv_core::models::{AgentMode, ProviderKind};
+use tv_core::Paths;
+use tv_runtime::{AgentRuntime, AutoApprover, RunOptions, RuntimeOptions};
+
+async fn mock_provider(counter: Arc<AtomicUsize>) -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let counter = counter.clone();
+            async move {
+                let turn = counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(body["model"], "mock-model");
+                if turn == 0 {
+                    assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
+                    Json(json!({
+                        "model": "mock-model",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_read",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": "{\"path\":\"README.md\"}"}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 8}
+                    }))
+                } else {
+                    let has_tool_result = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|message| message["role"] == "tool" && message["content"].as_str().unwrap_or("").contains("hello"));
+                    assert!(has_tool_result, "second turn must contain the tool result: {body}");
+                    Json(json!({
+                        "model": "mock-model",
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "The README says hello."},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 6}
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/v1")
+}
+
+#[tokio::test]
+async fn agent_runs_tool_loop_and_persists_report() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("README.md"), "hello from the workspace").unwrap();
+    let base_url = mock_provider(Arc::new(AtomicUsize::new(0))).await;
+    let mut config = Config::default();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url,
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 10,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        tools: true,
+        structured_output: true,
+        ..Default::default()
+    });
+    config.profiles.get_mut("engineer").unwrap().tools = vec!["read_file".into()];
+    config.execution.approval = ApprovalMode::Allow;
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths: paths.clone(),
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: true }),
+    })
+    .await
+    .unwrap();
+    let mut options = RunOptions::new("Read the README and report its content");
+    options.mode = Some(AgentMode::Autonomous);
+    let report = runtime.run(options).await.unwrap();
+    assert_eq!(report.status, "completed", "error: {:?}", report.error);
+    assert!(report.answer.contains("hello"));
+    assert_eq!(report.tool_calls, 1);
+    assert_eq!(report.usage.input_tokens, 50);
+    assert_eq!(report.usage.output_tokens, 14);
+    let memory = tv_memory::MemoryStore::open(&paths.database).unwrap();
+    assert_eq!(
+        memory.get_run(&report.run_id).unwrap().unwrap().status,
+        "completed"
+    );
+    assert!(paths
+        .recordings
+        .join(format!("{}.jsonl", report.run_id))
+        .exists());
+}

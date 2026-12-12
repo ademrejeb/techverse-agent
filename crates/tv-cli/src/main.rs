@@ -1,0 +1,1228 @@
+mod args;
+mod tui;
+
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use clap::{CommandFactory, Parser};
+use clap_complete::generate;
+use serde::Serialize;
+use serde_json::json;
+use tracing_subscriber::EnvFilter;
+
+use args::{
+    AgentCommand, ChatArgs, Cli, Command, ConfigCommand, McpCommand, MemoryCommand, ModelCommand,
+    ProviderCommand, ReplayCommand, RunArgs, SkillCommand,
+};
+use tv_core::config::{ApprovalMode, Config, ModelConfig, ProviderConfig};
+use tv_core::credentials::CredentialStore;
+use tv_core::models::{AgentMode, ProviderKind, RunReport};
+use tv_core::{Paths, TvError, TvResult};
+use tv_integrations::replay::{LocalRecorder, ReplayAdapter};
+use tv_integrations::Integrations;
+use tv_memory::MemoryStore;
+use tv_providers::{catalog, config_from_discovered, find, Registry};
+use tv_runtime::{
+    AgentRuntime, ApprovalRequest, Approver, AutoApprover, RunOptions, RuntimeOptions,
+    SkillRegistry,
+};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .compact()
+        .init();
+    let cli = Cli::parse();
+    match execute(cli).await {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn execute(cli: Cli) -> TvResult<i32> {
+    let paths = Paths::resolve()?;
+    paths.ensure()?;
+    let cwd = std::env::current_dir().map_err(|error| TvError::Config(error.to_string()))?;
+    let config_path = cli.config.unwrap_or_else(|| paths.config.clone());
+    let json = cli.json;
+    let command = cli.command;
+
+    match command {
+        None => {
+            let config = load_merged(&config_path, &cwd)?;
+            if !json && std::io::stdout().is_terminal() {
+                tui::run(config, paths)?;
+            } else {
+                print_dashboard(&config, &paths, json)?;
+            }
+            Ok(0)
+        }
+        Some(Command::Init { force }) => {
+            if force || !config_path.exists() {
+                Config::default().save(&config_path)?;
+                println!("wrote configuration to {}", config_path.display());
+            } else {
+                println!("configuration already exists at {}", config_path.display());
+            }
+            println!("data directory: {}", paths.data.display());
+            println!("next: tv provider add ollama (or another provider), then tv model discover");
+            Ok(0)
+        }
+        Some(Command::Doctor) => {
+            let config = load_merged(&config_path, &cwd)?;
+            doctor(&config, &paths, json)
+        }
+        Some(Command::Status) => {
+            let config = load_merged(&config_path, &cwd)?;
+            status(&config, &paths, json)
+        }
+        Some(Command::Provider { command }) => {
+            provider_command(command, &config_path, &paths, json).await
+        }
+        Some(Command::Model { command }) => {
+            model_command(command, &config_path, &paths, json).await
+        }
+        Some(Command::Agent { command }) => agent_command(command, &config_path, &cwd, json),
+        Some(Command::Run(args)) => run_command(args, None, &config_path, &paths, &cwd, json).await,
+        Some(Command::Plan(args)) => {
+            run_command(
+                args,
+                Some(AgentMode::Plan),
+                &config_path,
+                &paths,
+                &cwd,
+                json,
+            )
+            .await
+        }
+        Some(Command::Chat(args)) => chat_command(args, &config_path, &paths, &cwd).await,
+        Some(Command::Skill { command }) => skill_command(command, &paths, json),
+        Some(Command::Mcp { command }) => mcp_command(command, &config_path, &paths, json).await,
+        Some(Command::Memory { command }) => memory_command(command, &paths, &cwd, json),
+        Some(Command::Replay { command }) => {
+            replay_command(command, &config_path, &paths, json).await
+        }
+        Some(Command::Config { command }) => config_command(command, &config_path, &cwd, json),
+        Some(Command::Serve { allow_writes }) => {
+            let config = load_merged(&config_path, &cwd)?;
+            tv_server::serve(
+                config,
+                paths,
+                Arc::new(AutoApprover { allow: true }),
+                allow_writes,
+            )
+            .await?;
+            Ok(0)
+        }
+        Some(Command::Tui) => {
+            let config = load_merged(&config_path, &cwd)?;
+            tui::run(config, paths)?;
+            Ok(0)
+        }
+        Some(Command::Completions { shell }) => {
+            let mut command = Cli::command();
+            generate(shell, &mut command, "tv", &mut std::io::stdout());
+            Ok(0)
+        }
+    }
+}
+
+fn load_merged(path: &Path, workspace: &Path) -> TvResult<Config> {
+    Config::ensure_default(path)?;
+    Config::load_workspace(path, workspace)
+}
+
+fn load_global(path: &Path) -> TvResult<Config> {
+    Config::ensure_default(path)?;
+    Config::load(path)
+}
+
+fn print_json<T: Serialize>(value: &T) -> TvResult<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn print_dashboard(config: &Config, paths: &Paths, json_output: bool) -> TvResult<()> {
+    let memory = MemoryStore::open(&paths.database).ok();
+    let runs = memory
+        .as_ref()
+        .and_then(|store| store.list_runs(5).ok())
+        .unwrap_or_default();
+    let integrations = Integrations::from_config(&config.integrations);
+    if json_output {
+        return print_json(&json!({
+            "version": tv_core::VERSION,
+            "default_profile": config.default_profile,
+            "models": config.models.len(),
+            "providers": config.providers.len(),
+            "runs": runs.len(),
+            "integrations": integrations.statuses(),
+        }));
+    }
+    println!("TechVerse agent {}", tv_core::VERSION);
+    println!("config: {}", config.paths_display());
+    println!(
+        "profile: {} | providers: {} | models: {}",
+        config.default_profile,
+        config.providers.len(),
+        config.models.len()
+    );
+    println!("memory runs: {}", runs.len());
+    for status in integrations.statuses() {
+        println!(
+            "integration {}: {} ({})",
+            status.name,
+            if status.available {
+                "ready"
+            } else {
+                "unavailable"
+            },
+            status.detail
+        );
+    }
+    println!("\nnext: tv run \"describe the task\" | tv plan \"...\" | tv --help");
+    Ok(())
+}
+
+trait ConfigDisplay {
+    fn paths_display(&self) -> String;
+}
+impl ConfigDisplay for Config {
+    fn paths_display(&self) -> String {
+        Paths::resolve()
+            .map(|paths| paths.config.display().to_string())
+            .unwrap_or_else(|_| "unknown".into())
+    }
+}
+
+fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
+    let validation = config.validate();
+    let memory = MemoryStore::open(&paths.database);
+    let integrations = Integrations::from_config(&config.integrations);
+    let statuses = integrations.statuses();
+    let provider_count = config
+        .providers
+        .values()
+        .filter(|provider| provider.enabled)
+        .count();
+    let model_count = config.models.len();
+    let credentials = paths.credentials.exists();
+    let checks = json!({
+        "version": tv_core::VERSION,
+        "config": config_path_display(paths),
+        "config_valid": validation.is_ok(),
+        "config_error": validation.as_ref().err().map(|error| error.to_string()),
+        "data_dir": paths.data,
+        "database": paths.database,
+        "database_ok": memory.is_ok(),
+        "credentials_file": credentials,
+        "master_key_configured": Config::credentials_passphrase().is_some(),
+        "providers_enabled": provider_count,
+        "models": model_count,
+        "integrations": statuses,
+    });
+    if json_output {
+        print_json(&checks)?;
+    } else {
+        println!("TechVerse agent {}", tv_core::VERSION);
+        println!("config valid: {}", checks["config_valid"]);
+        if let Some(error) = checks["config_error"].as_str() {
+            println!("config error: {error}");
+        }
+        println!("data: {}", paths.data.display());
+        println!(
+            "database: {} ({})",
+            paths.database.display(),
+            if checks["database_ok"].as_bool().unwrap_or(false) {
+                "ok"
+            } else {
+                "failed"
+            }
+        );
+        println!(
+            "credentials: {} | master key: {}",
+            credentials, checks["master_key_configured"]
+        );
+        println!("providers: {provider_count} | models: {model_count}");
+        for status in &statuses {
+            println!(
+                "integration {}: {} — {}",
+                status.name,
+                if status.available {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+                status.detail
+            );
+        }
+        if model_count == 0 {
+            println!("next: tv provider add ollama && tv model discover");
+        }
+    }
+    Ok(if validation.is_ok() && memory.is_ok() {
+        0
+    } else {
+        1
+    })
+}
+
+fn config_path_display(paths: &Paths) -> String {
+    paths.config.display().to_string()
+}
+
+fn status(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
+    let memory = MemoryStore::open(&paths.database)?;
+    let runs = memory.list_runs(10)?;
+    let sessions = memory.list_sessions(10)?;
+    let integrations = Integrations::from_config(&config.integrations);
+    let value = json!({
+        "version": tv_core::VERSION,
+        "default_profile": config.default_profile,
+        "providers": config.providers.keys().collect::<Vec<_>>(),
+        "models": config.models,
+        "memory_records": memory.count_memories()?,
+        "runs": runs,
+        "sessions": sessions,
+        "integrations": integrations.statuses(),
+        "mcp_servers": config.mcp_servers.keys().collect::<Vec<_>>(),
+    });
+    if json_output {
+        print_json(&value)?;
+    } else {
+        println!("default profile: {}", config.default_profile);
+        println!(
+            "providers: {}",
+            config
+                .providers
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!(
+            "models: {}",
+            config
+                .models
+                .iter()
+                .map(|model| format!("{}/{}", model.provider, model.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!("memory records: {}", value["memory_records"]);
+        println!("recent runs:");
+        for run in &runs {
+            println!(
+                "  {}  {}  {}  {}",
+                run.run_id,
+                run.status,
+                run.model,
+                tv_core::util::truncate_chars(&run.task, 80)
+            );
+        }
+        for status in integrations.statuses() {
+            println!(
+                "integration {}: {}",
+                status.name,
+                if status.available {
+                    "ready"
+                } else {
+                    "unavailable"
+                }
+            );
+        }
+    }
+    Ok(0)
+}
+
+async fn provider_command(
+    command: ProviderCommand,
+    config_path: &Path,
+    paths: &Paths,
+    json_output: bool,
+) -> TvResult<i32> {
+    match command {
+        ProviderCommand::List => {
+            let config = load_global(config_path)?;
+            let mut rows = Vec::new();
+            for (name, provider) in &config.providers {
+                rows.push(json!({"name": name, "kind": provider.kind, "base_url": provider.base_url, "enabled": provider.enabled, "api_key_env": provider.api_key_env}));
+            }
+            if json_output {
+                print_json(&json!({"providers": rows, "presets": catalog()}))?;
+            } else {
+                println!("configured providers:");
+                for row in &rows {
+                    println!(
+                        "  {:<16} {:<10} {}",
+                        row["name"].as_str().unwrap_or(""),
+                        row["kind"].as_str().unwrap_or(""),
+                        row["base_url"].as_str().unwrap_or("")
+                    );
+                }
+                println!("\npresets:");
+                for preset in catalog() {
+                    println!("  {:<16} {:<40} {}", preset.id, preset.name, preset.notes);
+                }
+            }
+            Ok(0)
+        }
+        ProviderCommand::Add {
+            preset,
+            name,
+            base_url,
+            kind,
+            api_key_env,
+            api_key,
+            model,
+            no_discover,
+        } => {
+            let mut config = load_global(config_path)?;
+            let preset = preset.as_deref().and_then(find);
+            let name = name
+                .or_else(|| preset.as_ref().map(|preset| preset.id.to_string()))
+                .unwrap_or_else(|| "custom".into());
+            let kind = match kind.as_deref() {
+                Some("anthropic") => ProviderKind::Anthropic,
+                Some("ollama") => ProviderKind::Ollama,
+                Some("custom") => ProviderKind::Custom,
+                Some("openai") => ProviderKind::Openai,
+                Some(other) => {
+                    return Err(TvError::Config(format!("unknown provider kind `{other}`")))
+                }
+                None => preset
+                    .as_ref()
+                    .map(|preset| preset.kind)
+                    .unwrap_or(ProviderKind::Openai),
+            };
+            let base_url = base_url
+                .or_else(|| preset.as_ref().map(|preset| preset.base_url.to_string()))
+                .ok_or_else(|| TvError::Config("provide --base-url or a known preset".into()))?;
+            let api_key_env = api_key_env.or_else(|| {
+                preset
+                    .as_ref()
+                    .and_then(|preset| preset.api_key_env)
+                    .map(str::to_string)
+            });
+            let provider = ProviderConfig {
+                kind,
+                base_url,
+                api_key_env,
+                headers: Default::default(),
+                organization: None,
+                timeout_seconds: 120,
+                enabled: true,
+            };
+            config.providers.insert(name.clone(), provider);
+            if let Some(key) = api_key {
+                let passphrase = Config::credentials_passphrase().ok_or_else(|| {
+                    TvError::Config(
+                        "set TV_MASTER_KEY or TV_PASSPHRASE before storing an API key".into(),
+                    )
+                })?;
+                let mut store = CredentialStore::open(&paths.credentials, passphrase)?;
+                store.set(&name, key)?;
+                println!("stored encrypted credential for {name}");
+            }
+            config.save(config_path)?;
+            if let Some(model) = model {
+                if !config
+                    .models
+                    .iter()
+                    .any(|item| item.provider == name && item.id == model)
+                {
+                    config.models.push(ModelConfig {
+                        provider: name.clone(),
+                        id: model.clone(),
+                        display_name: model,
+                        context_window: 32_000,
+                        max_output_tokens: 4096,
+                        tools: true,
+                        structured_output: true,
+                        vision: false,
+                        local: matches!(kind, ProviderKind::Ollama),
+                        ..Default::default()
+                    });
+                    config.save(config_path)?;
+                }
+            }
+            if !no_discover {
+                match Registry::from_config(&config, paths) {
+                    Ok(registry) => match registry.provider(&name) {
+                        Ok(provider) => match provider.list_models().await {
+                            Ok(models) if !models.is_empty() => {
+                                for discovered in models {
+                                    if !config.models.iter().any(|item| item.provider == name && item.id == discovered.id) {
+                                        config.models.push(config_from_discovered(&name, &discovered));
+                                    }
+                                }
+                                config.save(config_path)?;
+                                println!("discovered {} model(s) for {name}", config.models.iter().filter(|item| item.provider == name).count());
+                            }
+                            Ok(_) => println!("provider {name} returned no models; add one with --model or inspect the endpoint"),
+                            Err(error) => println!("model discovery failed: {error}"),
+                        },
+                        Err(error) => println!("provider build failed: {error}"),
+                    },
+                    Err(error) => println!("model discovery skipped: {error}"),
+                }
+            }
+            println!("provider {name} configured");
+            Ok(0)
+        }
+        ProviderCommand::Test { name } => {
+            let config = load_global(config_path)?;
+            let registry = Registry::from_config(&config, paths)?;
+            let result = registry.test(&name).await?;
+            if json_output {
+                print_json(&json!({"provider": name, "result": result}))?;
+            } else {
+                println!("{result}");
+            }
+            Ok(0)
+        }
+        ProviderCommand::Models { name } => {
+            let config = load_global(config_path)?;
+            let registry = Registry::from_config(&config, paths)?;
+            let provider = registry.provider(&name)?;
+            let models = provider.list_models().await?;
+            if json_output {
+                print_json(&models)?;
+            } else {
+                for model in models {
+                    println!(
+                        "{}/{}  context={}  tools={}",
+                        model.provider, model.id, model.context_window, model.capabilities.tools
+                    );
+                }
+            }
+            Ok(0)
+        }
+        ProviderCommand::Remove { name } => {
+            let mut config = load_global(config_path)?;
+            if config.providers.remove(&name).is_none() {
+                return Err(TvError::NotFound(format!("provider `{name}`")));
+            }
+            config.models.retain(|model| model.provider != name);
+            config.save(config_path)?;
+            println!("removed provider {name} and its configured models");
+            Ok(0)
+        }
+    }
+}
+
+async fn model_command(
+    command: ModelCommand,
+    config_path: &Path,
+    paths: &Paths,
+    json_output: bool,
+) -> TvResult<i32> {
+    match command {
+        ModelCommand::List => {
+            let config = load_global(config_path)?;
+            if json_output {
+                print_json(&config.models)?;
+            } else if config.models.is_empty() {
+                println!(
+                    "no models configured; run `tv provider add <preset>` and `tv model discover`"
+                );
+            } else {
+                for model in &config.models {
+                    println!(
+                        "{:<24} {:<40} ctx={:<8} tools={} local={} cost={:?}/{:?}",
+                        model.provider,
+                        model.id,
+                        model.context_window,
+                        model.tools,
+                        model.local,
+                        model.input_cost_per_million,
+                        model.output_cost_per_million
+                    );
+                }
+            }
+            Ok(0)
+        }
+        ModelCommand::Discover => {
+            let mut config = load_global(config_path)?;
+            let registry = Registry::from_config(&config, paths)?;
+            let discoveries = registry.discover_models().await;
+            let mut added = 0;
+            for (provider, result) in discoveries {
+                match result {
+                    Ok(models) => {
+                        for discovered in models {
+                            if !config
+                                .models
+                                .iter()
+                                .any(|item| item.provider == provider && item.id == discovered.id)
+                            {
+                                config
+                                    .models
+                                    .push(config_from_discovered(&provider, &discovered));
+                                added += 1;
+                            }
+                        }
+                    }
+                    Err(error) => eprintln!("warning: {provider} model discovery failed: {error}"),
+                }
+            }
+            config.save(config_path)?;
+            println!("added {added} model(s); {} total", config.models.len());
+            Ok(0)
+        }
+        ModelCommand::Inspect { key } => {
+            let config = load_global(config_path)?;
+            let model = config
+                .models
+                .iter()
+                .find(|model| format!("{}/{}", model.provider, model.id) == key || model.id == key)
+                .ok_or_else(|| TvError::NotFound(format!("model `{key}`")))?;
+            if json_output {
+                print_json(model)?;
+            } else {
+                println!("{}", toml::to_string_pretty(model)?);
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn agent_command(
+    command: AgentCommand,
+    config_path: &Path,
+    workspace: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    let config = load_merged(config_path, workspace)?;
+    match command {
+        AgentCommand::List => {
+            if json_output {
+                print_json(&config.profiles)?;
+            } else {
+                for (name, profile) in &config.profiles {
+                    println!(
+                        "{:<14} {:<28} model={:?} mode={:?} tools={}",
+                        name,
+                        profile.description,
+                        profile.model,
+                        profile.mode,
+                        profile.tools.len()
+                    );
+                }
+            }
+            Ok(0)
+        }
+        AgentCommand::Inspect { name } => {
+            let profile = config
+                .profiles
+                .get(&name)
+                .ok_or_else(|| TvError::NotFound(format!("agent profile `{name}`")))?;
+            if json_output {
+                print_json(profile)?;
+            } else {
+                println!("{}", toml::to_string_pretty(profile)?);
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn run_command(
+    args: RunArgs,
+    forced_mode: Option<AgentMode>,
+    config_path: &Path,
+    paths: &Paths,
+    cwd: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    let mut config = load_merged(config_path, cwd)?;
+    let default_profile = config.default_profile.clone();
+    let workspace = args.workspace.clone().unwrap_or_else(|| cwd.to_path_buf());
+    if args.yes {
+        config.execution.approval = ApprovalMode::Allow;
+    }
+    let approver: Arc<dyn Approver> = if args.yes {
+        Arc::new(AutoApprover { allow: true })
+    } else {
+        Arc::new(CliApprover)
+    };
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths: paths.clone(),
+        workspace,
+        profile: args.profile.clone().unwrap_or(default_profile),
+        approver,
+    })
+    .await?;
+    let mut options = RunOptions::new(args.task.join(" "));
+    options.mode = forced_mode.or_else(|| args.mode.map(AgentMode::from));
+    options.session_id = args.session;
+    options.resume = args.resume;
+    options.verification_commands = args.verify;
+    options.max_iterations = args.max_steps;
+    let report = runtime.run(options).await?;
+    render_report(&report, json_output)?;
+    Ok(if report.status == "completed" { 0 } else { 1 })
+}
+
+async fn chat_command(
+    args: ChatArgs,
+    config_path: &Path,
+    paths: &Paths,
+    cwd: &Path,
+) -> TvResult<i32> {
+    let config = load_merged(config_path, cwd)?;
+    let default_profile = config.default_profile.clone();
+    let approver: Arc<dyn Approver> = if args.yes {
+        Arc::new(AutoApprover { allow: true })
+    } else {
+        Arc::new(CliApprover)
+    };
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths: paths.clone(),
+        workspace: args.workspace.clone().unwrap_or_else(|| cwd.to_path_buf()),
+        profile: args.profile.unwrap_or(default_profile),
+        approver,
+    })
+    .await?;
+    let mut session = args.session;
+    println!("TechVerse agent chat. /help for commands, /exit to quit.");
+    loop {
+        print!("\n> ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        if std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|error| TvError::Config(error.to_string()))?
+            == 0
+        {
+            break;
+        }
+        let task = line.trim();
+        if task.is_empty() {
+            continue;
+        }
+        if task == "/exit" || task == "/quit" {
+            break;
+        }
+        if task == "/help" {
+            println!("/exit, /quit  leave chat\n/help        show this help\nAny other input runs one task in the current session.");
+            continue;
+        }
+        let mut options = RunOptions::new(task);
+        options.session_id = session.clone();
+        let report = runtime.run(options).await?;
+        println!("\n{}", report.answer);
+        if !report.verification.is_empty() {
+            for verification in &report.verification {
+                println!(
+                    "verify {}: {}",
+                    verification.command,
+                    if verification.success { "ok" } else { "failed" }
+                );
+            }
+        }
+        if report.status != "completed" {
+            println!(
+                "status: {} ({})",
+                report.status,
+                report.error.unwrap_or_default()
+            );
+        }
+        session = Some(report.session_id);
+    }
+    Ok(0)
+}
+
+fn render_report(report: &RunReport, json_output: bool) -> TvResult<()> {
+    if json_output {
+        return print_json(report);
+    }
+    println!("status: {}", report.status);
+    println!("model: {}/{}", report.provider, report.model);
+    println!(
+        "iterations: {} | tool calls: {} | tokens: {} in / {} out",
+        report.iterations, report.tool_calls, report.usage.input_tokens, report.usage.output_tokens
+    );
+    if let Some(cost) = report.usage.cost_usd {
+        println!("estimated cost: ${cost:.6}");
+    }
+    println!(
+        "context: {}/{} tokens, {} message(s) dropped",
+        report.context.used_tokens, report.context.budget_tokens, report.context.dropped_messages
+    );
+    println!("\n{}", report.answer);
+    if !report.verification.is_empty() {
+        println!("\nverification:");
+        for verification in &report.verification {
+            println!(
+                "  {}: {} (exit {:?})",
+                verification.command,
+                if verification.success { "ok" } else { "FAILED" },
+                verification.exit_code
+            );
+            if !verification.success {
+                println!(
+                    "{}",
+                    tv_core::util::truncate_chars(&verification.output, 4000)
+                );
+            }
+        }
+    }
+    if let Some(error) = &report.error {
+        println!("\nerror: {error}");
+    }
+    Ok(())
+}
+
+fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) -> TvResult<i32> {
+    let mut registry = SkillRegistry::load_dirs(std::slice::from_ref(&paths.skills))?;
+    match command {
+        SkillCommand::List => {
+            if json_output {
+                print_json(&registry.list())?;
+            } else if registry.list().is_empty() {
+                println!("no skills installed in {}", paths.skills.display());
+            } else {
+                for skill in registry.list() {
+                    println!(
+                        "{:<24} {}",
+                        skill.name,
+                        tv_core::util::truncate_chars(&skill.description, 100)
+                    );
+                }
+            }
+            Ok(0)
+        }
+        SkillCommand::Install { source } => {
+            let skill = registry.install_local(&source, &paths.skills)?;
+            println!(
+                "installed skill `{}` at {}",
+                skill.name,
+                skill.path.display()
+            );
+            Ok(0)
+        }
+        SkillCommand::Remove { name } => {
+            if registry.remove(&name)? {
+                println!("removed skill `{name}`");
+            } else {
+                println!("skill `{name}` not installed");
+            }
+            Ok(0)
+        }
+        SkillCommand::Inspect { name } => {
+            let skill = registry
+                .get(&name)
+                .ok_or_else(|| TvError::NotFound(format!("skill `{name}`")))?;
+            if json_output {
+                print_json(skill)?;
+            } else {
+                println!(
+                    "# {}\n\n{}\n\n{}",
+                    skill.name, skill.description, skill.body
+                );
+            }
+            Ok(0)
+        }
+        SkillCommand::Validate { path } => {
+            let skill = tv_runtime::skills::parse_skill(&path, "validation")?;
+            println!("valid skill: {} — {}", skill.name, skill.description);
+            Ok(0)
+        }
+    }
+}
+
+async fn mcp_command(
+    command: McpCommand,
+    config_path: &Path,
+    paths: &Paths,
+    json_output: bool,
+) -> TvResult<i32> {
+    let mut config = load_global(config_path)?;
+    match command {
+        McpCommand::List => {
+            if json_output {
+                print_json(&config.mcp_servers)?;
+            } else if config.mcp_servers.is_empty() {
+                println!("no MCP servers configured");
+            } else {
+                for (name, server) in &config.mcp_servers {
+                    println!(
+                        "{:<16} transport={} command={:?} url={:?} enabled={}",
+                        name, server.transport, server.command, server.url, server.enabled
+                    );
+                }
+            }
+            Ok(0)
+        }
+        McpCommand::Add {
+            name,
+            command,
+            args,
+            url,
+        } => {
+            if command.is_none() && url.is_none() {
+                return Err(TvError::Config(
+                    "provide --command for stdio or --url for HTTP".into(),
+                ));
+            }
+            let transport = if command.is_some() { "stdio" } else { "http" };
+            config.mcp_servers.insert(
+                name.clone(),
+                tv_core::config::McpServerConfig {
+                    transport: transport.into(),
+                    command,
+                    args,
+                    url,
+                    headers: Default::default(),
+                    enabled: true,
+                },
+            );
+            config.save(config_path)?;
+            println!("configured MCP server {name}");
+            let _ = paths;
+            Ok(0)
+        }
+        McpCommand::Remove { name } => {
+            if config.mcp_servers.remove(&name).is_none() {
+                return Err(TvError::NotFound(format!("MCP server `{name}`")));
+            }
+            config.save(config_path)?;
+            println!("removed MCP server {name}");
+            Ok(0)
+        }
+        McpCommand::Test { name } => {
+            let server = config
+                .mcp_servers
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| TvError::NotFound(format!("MCP server `{name}`")))?;
+            let mut client = tv_runtime::mcp::McpClient::connect(&name, &server).await?;
+            let result = client.test().await?;
+            if json_output {
+                print_json(&json!({"server": name, "result": result}))?;
+            } else {
+                println!("{result}");
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn memory_command(
+    command: MemoryCommand,
+    paths: &Paths,
+    workspace: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    let memory = MemoryStore::open(&paths.database)?;
+    let project = workspace
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("workspace");
+    match command {
+        MemoryCommand::Search {
+            query,
+            project: project_arg,
+            limit,
+        } => {
+            let records =
+                memory.search_memories(project_arg.as_deref().or(Some(project)), &query, limit)?;
+            if json_output {
+                print_json(&records)?;
+            } else {
+                for record in records {
+                    println!(
+                        "{}  [{}] {} ({})",
+                        record.id, record.kind, record.content, record.created_at
+                    );
+                }
+            }
+            Ok(0)
+        }
+        MemoryCommand::Add {
+            content,
+            kind,
+            project: project_arg,
+            tags,
+        } => {
+            let tags: Vec<String> = tags
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(|tag| tag.trim().to_string())
+                        .filter(|tag| !tag.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let record = memory.add_memory(
+                project_arg.as_deref().or(Some(project)),
+                &kind,
+                &content,
+                "user",
+                0.9,
+                &tags,
+            )?;
+            if json_output {
+                print_json(&record)?;
+            } else {
+                println!("stored memory {}", record.id);
+            }
+            Ok(0)
+        }
+        MemoryCommand::List { limit } => {
+            let records = memory.search_memories(None, "", limit)?;
+            if json_output {
+                print_json(&records)?;
+            } else {
+                for record in records {
+                    println!(
+                        "{}  [{}] {}",
+                        record.id,
+                        record.kind,
+                        tv_core::util::truncate_chars(&record.content, 160)
+                    );
+                }
+            }
+            Ok(0)
+        }
+        MemoryCommand::Delete { id } => {
+            if memory.delete_memory(&id)? {
+                println!("deleted memory {id}");
+            } else {
+                println!("memory {id} not found");
+            }
+            Ok(0)
+        }
+    }
+}
+
+async fn replay_command(
+    command: ReplayCommand,
+    config_path: &Path,
+    paths: &Paths,
+    json_output: bool,
+) -> TvResult<i32> {
+    let config = load_global(config_path)?;
+    let replay = ReplayAdapter::new(&config.integrations.replay);
+    match command {
+        ReplayCommand::List { limit } => {
+            match replay.list_recordings(limit).await {
+                Ok(recordings) => {
+                    if json_output {
+                        print_json(&recordings)?;
+                    } else {
+                        for recording in recordings {
+                            println!(
+                                "{:<24} {:<20} events={} errors={} {}",
+                                recording.id,
+                                recording.name,
+                                recording.event_count,
+                                recording.error_count,
+                                recording.started_at
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Replay collector unavailable: {error}; local recordings:");
+                    let local = LocalRecorder::new(&paths.recordings);
+                    for (id, path) in local.list()? {
+                        println!("{id}  {}", path.display());
+                    }
+                }
+            }
+            Ok(0)
+        }
+        ReplayCommand::Inspect { id } => {
+            match replay.get_recording(&id).await {
+                Ok(value) => {
+                    if json_output {
+                        print_json(&value)?;
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&value)?);
+                    }
+                }
+                Err(error) => {
+                    let local = LocalRecorder::new(&paths.recordings);
+                    match local.read(&id) {
+                        Ok(events) => {
+                            if json_output {
+                                print_json(&events)?;
+                            } else {
+                                for event in events {
+                                    println!("{}", serde_json::to_string(&event)?);
+                                }
+                            }
+                        }
+                        Err(_) => return Err(error),
+                    }
+                }
+            }
+            Ok(0)
+        }
+        ReplayCommand::Local => {
+            let local = LocalRecorder::new(&paths.recordings);
+            let entries = local.list()?;
+            if json_output {
+                print_json(
+                    &entries
+                        .iter()
+                        .map(|(id, path)| json!({"id": id, "path": path}))
+                        .collect::<Vec<_>>(),
+                )?;
+            } else {
+                for (id, path) in entries {
+                    println!("{id}  {}", path.display());
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn config_command(
+    command: ConfigCommand,
+    config_path: &Path,
+    workspace: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    match command {
+        ConfigCommand::Show => {
+            let config = load_merged(config_path, workspace)?;
+            if json_output {
+                print_json(&config)?;
+            } else {
+                print!("{}", toml::to_string_pretty(&config)?);
+            }
+            Ok(0)
+        }
+        ConfigCommand::Validate => {
+            let config = load_merged(config_path, workspace)?;
+            config.validate()?;
+            println!("configuration is valid: {}", config_path.display());
+            Ok(0)
+        }
+        ConfigCommand::Explain => {
+            println!("Configuration precedence (highest last): built-in defaults -> {} -> {}/.tv.toml -> CLI overrides", config_path.display(), workspace.display());
+            println!(
+                "Agent profiles and model routing are resolved from the merged configuration."
+            );
+            Ok(0)
+        }
+        ConfigCommand::Set { key, value } => {
+            let original = std::fs::read_to_string(config_path).unwrap_or_default();
+            let mut document: toml_edit::DocumentMut = original
+                .parse()
+                .map_err(|error: toml_edit::TomlError| TvError::Config(error.to_string()))?;
+            let parsed: toml_edit::DocumentMut = format!("value = {value}")
+                .parse()
+                .map_err(|error: toml_edit::TomlError| TvError::Config(error.to_string()))?;
+            let item = parsed
+                .get("value")
+                .cloned()
+                .ok_or_else(|| TvError::Config("could not parse value".into()))?;
+            set_dotted(&mut document, &key, item)?;
+            let text = document.to_string();
+            std::fs::write(config_path, &text)?;
+            match Config::load(config_path) {
+                Ok(config) => {
+                    config.validate()?;
+                    println!("set {key} = {value}");
+                    Ok(0)
+                }
+                Err(error) => {
+                    std::fs::write(config_path, original)?;
+                    Err(TvError::Config(format!(
+                        "configuration change rejected: {error}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+fn set_dotted(
+    document: &mut toml_edit::DocumentMut,
+    key: &str,
+    item: toml_edit::Item,
+) -> TvResult<()> {
+    let parts: Vec<&str> = key.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(TvError::Config("empty configuration key".into()));
+    }
+    let mut table = document.as_table_mut();
+    for part in &parts[..parts.len() - 1] {
+        if !table.contains_key(part) {
+            table.insert(part, toml_edit::Item::Table(toml_edit::Table::new()));
+        }
+        table = table
+            .get_mut(part)
+            .and_then(|item| item.as_table_mut())
+            .ok_or_else(|| TvError::Config(format!("`{part}` is not a table")))?;
+    }
+    table.insert(parts[parts.len() - 1], item);
+    Ok(())
+}
+
+struct CliApprover;
+
+#[async_trait]
+impl Approver for CliApprover {
+    async fn approve(&self, request: &ApprovalRequest) -> TvResult<bool> {
+        if !std::io::stdin().is_terminal() {
+            eprintln!("approval required for {} but stdin is not interactive; rerun with --yes for deliberate non-interactive use", request.tool);
+            return Ok(false);
+        }
+        eprintln!("\napproval required: {}", request.tool);
+        eprintln!("risk: {:?}", request.risk);
+        eprintln!("{}", request.summary);
+        if let Some(command) = &request.command {
+            eprintln!("command: {command}");
+        }
+        if let Some(path) = &request.path {
+            eprintln!("path: {path}");
+        }
+        print!("approve? [y/N] ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|error| TvError::Config(error.to_string()))?;
+        Ok(matches!(
+            line.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotted_config_set_creates_tables() {
+        let mut document: toml_edit::DocumentMut = String::new().parse().unwrap();
+        let parsed: toml_edit::DocumentMut = "value = 3".parse().unwrap();
+        set_dotted(
+            &mut document,
+            "context.max_context",
+            parsed.get("value").cloned().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(document["context"]["max_context"].as_integer(), Some(3));
+    }
+}

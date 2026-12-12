@@ -1,0 +1,31 @@
+[package]
+name = "tv-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tv-core = { path = "../tv-core" }
+tv-memory = { path = "../tv-memory" }
+tv-integrations = { path = "../tv-integrations" }
+tv-providers = { path = "../tv-providers" }
+async-trait.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+reqwest.workspace = true
+ignore.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,127 @@
+# Providers, models and routing
+
+## Native transports
+
+| Protocol | Used by | Chat | Tools | Model listing | Streaming |
+|---|---|---|---|---|---|
+| OpenAI-compatible | OpenAI and most presets | yes | yes | `GET /models` | SSE transport implemented; runtime is non-streaming |
+| Anthropic Messages | Anthropic | yes | yes | `GET /v1/models` | no |
+| Ollama native | Ollama | yes | yes (model-dependent) | `GET /api/tags` | no |
+
+`ProviderCapabilities` is a starting capability profile. Model-level
+`ModelConfig` can override tools/structured/vision/local and context. Do not
+assume every OpenAI-compatible endpoint implements tools or structured output.
+
+## Presets
+
+The catalog includes:
+
+- Cloud: OpenAI, Anthropic, Google AI Studio (OpenAI compatibility), Azure
+  OpenAI template, Mistral, Cohere compatibility, xAI, DeepSeek, Perplexity,
+  Qwen/DashScope, Zhipu, Moonshot, MiniMax.
+- Gateways/platforms: OpenRouter, LiteLLM, Groq, Cerebras, Together, Fireworks,
+  NVIDIA NIM, Hugging Face, SambaNova, Nebius, Novita, SiliconFlow, Cloudflare
+  Workers AI, Replicate (compatibility caveat).
+- Local: Ollama, LM Studio, llama.cpp server, vLLM, SGLang, LocalAI,
+  llama-swap, Hugging Face TGI, mistral.rs.
+
+Not every provider offers the same API. AWS Bedrock SigV4, Google Vertex auth and
+Replicate's native prediction API are **not** implemented as native adapters.
+Use an OpenAI-compatible gateway/proxy or a custom preset if the endpoint is
+compatible.
+
+## Onboarding
+
+```bash
+tv provider list
+tv provider add openai
+tv provider add anthropic
+tv provider add openrouter
+tv provider add ollama
+tv provider add custom --name gateway --base-url http://127.0.0.1:9000/v1
+tv provider test openai
+tv provider models openai
+```
+
+Adding a provider attempts model discovery unless `--no-discover` is passed.
+Discovered models get conservative metadata (`32k` context, `4096` output) and a
+note to verify. Override them in config:
+
+```toml
+[[models]]
+provider = "openai"
+id = "gpt-5-codex"
+display_name = "GPT-5 Codex"
+context_window = 400000
+max_output_tokens = 128000
+tools = true
+structured_output = true
+input_cost_per_million = 1.25
+output_cost_per_million = 10.0
+```
+
+## Credentials
+
+Resolution order:
+
+1. `api_key_env` environment variable.
+2. Encrypted local credential under the provider name (or `<name>:api_key`).
+
+Store encrypted credentials only when `TV_MASTER_KEY` or `TV_PASSPHRASE` is set:
+
+```bash
+TV_MASTER_KEY='...' tv provider add openai --api-key 'sk-...'
+```
+
+The key is never printed or written in plaintext. Without a passphrase, use
+environment variables.
+
+## Routing
+
+```toml
+[routing]
+strategy = "balanced"
+allow_escalation = true
+max_retries = 2
+budget_usd = 2.00
+```
+
+Strategies score candidates by context fit, tool/structured capability, local
+flag, reliability, latency and estimated cost. `CheapestCapable` does not mean
+"free if the model cannot do the task": capability filters run first.
+
+Escalation only moves to a model with higher quality; it never silently
+downgrades. Provider failures are retried, then escalated while the configured
+retry budget allows.
+
+## Profiles
+
+```bash
+tv agent list
+tv agent inspect engineer
+```
+
+Profiles are compositions of instructions, model, planner model, tools, skills,
+temperature, max steps and context profile. A profile model overrides routing.
+
+## Local models
+
+```bash
+ollama serve
+ollama pull qwen2.5-coder:7b
+tv provider add ollama
+tv model discover
+tv run "..." --mode local-efficient --profile engineer
+```
+
+The local-efficient mode gives the model small objectives and a limited tool
+surface. The harness does not benchmark or guarantee a specific local model's
+quality. Hardware-aware model-fit recommendations and inference tuning are
+roadmap items, not implemented features.
+
+## Limitations
+
+- Streaming is exposed by the OpenAI transport but not consumed by the CLI.
+- Provider tokenizers are not used; token counts are conservative estimates.
+- Pricing is metadata, not a live billing source.
+- OAuth-based providers (Vertex, Bedrock, some gateways) need external setup.

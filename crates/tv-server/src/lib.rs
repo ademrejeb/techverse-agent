@@ -1,0 +1,364 @@
+//! Local HTTP API for the VS Code extension and other thin clients. The Rust
+//! runtime owns all business logic; this crate only adapts HTTP to it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tower_http::cors::CorsLayer;
+use tracing::info;
+
+use tv_core::config::{ApprovalMode, Config};
+use tv_core::models::{AgentMode, RunReport};
+use tv_core::{Paths, TvError, TvResult};
+use tv_integrations::Integrations;
+use tv_memory::MemoryStore;
+use tv_runtime::{AgentRuntime, Approver, AutoApprover, RunOptions, RuntimeOptions};
+
+#[derive(Clone)]
+pub struct ServerState {
+    pub config: Config,
+    pub paths: Paths,
+    pub approver: Arc<dyn Approver>,
+    pub token: Option<String>,
+    pub allow_writes: bool,
+}
+
+pub async fn serve(
+    config: Config,
+    paths: Paths,
+    approver: Arc<dyn Approver>,
+    allow_writes: bool,
+) -> TvResult<()> {
+    let token = config
+        .server
+        .token_env
+        .as_ref()
+        .and_then(|name| std::env::var(name).ok())
+        .filter(|value| !value.trim().is_empty());
+    let state = ServerState {
+        config: config.clone(),
+        paths: paths.clone(),
+        approver,
+        token,
+        allow_writes,
+    };
+    let app = router(state);
+    let address = format!("{}:{}", config.server.bind, config.server.port);
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .map_err(|error| TvError::Config(format!("cannot bind server to {address}: {error}")))?;
+    info!("TV agent server listening on http://{address}");
+    println!("TechVerse agent API listening on http://{address}");
+    if config
+        .server
+        .token_env
+        .as_deref()
+        .is_some_and(|name| std::env::var(name).is_err())
+    {
+        println!("warning: server token env is not set; the API is local-only but unauthenticated");
+    }
+    axum::serve(listener, app)
+        .await
+        .map_err(|error| TvError::Config(format!("server failed: {error}")))
+}
+
+pub fn router(state: ServerState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/status", get(status))
+        .route("/v1/models", get(models))
+        .route("/v1/agents", get(agents))
+        .route("/v1/runs", get(runs))
+        .route("/v1/run", post(run))
+        .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn auth(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if request.uri().path() == "/health" || state.token.is_none() {
+        return next.run(request).await;
+    }
+    let supplied = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .or_else(|| {
+            headers
+                .get("x-tv-token")
+                .and_then(|value| value.to_str().ok())
+        });
+    if supplied == state.token.as_deref() {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"invalid or missing server token"})),
+        )
+            .into_response()
+    }
+}
+
+async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "ok": true,
+        "name": "techverse-agent",
+        "version": tv_core::VERSION,
+        "workspace_default": std::env::current_dir().ok(),
+        "server": {"bind": state.config.server.bind, "port": state.config.server.port},
+    }))
+}
+
+async fn status(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let integrations = Integrations::from_config(&state.config.integrations);
+    let memory = MemoryStore::open(&state.paths.database).ok();
+    Json(json!({
+        "version": tv_core::VERSION,
+        "default_profile": state.config.default_profile,
+        "providers": state.config.providers.iter().map(|(name, provider)| json!({
+            "name": name, "kind": provider.kind, "base_url": provider.base_url, "enabled": provider.enabled
+        })).collect::<Vec<_>>(),
+        "models": state.config.models,
+        "integrations": integrations.statuses(),
+        "memory": memory.as_ref().and_then(|store| store.count_memories().ok()),
+        "runs": memory.as_ref().and_then(|store| store.list_runs(5).ok()).map(|runs| runs.len()),
+    }))
+}
+
+async fn models(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    Json(json!({ "models": state.config.models }))
+}
+
+async fn agents(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    Json(json!({ "agents": state.config.profiles }))
+}
+
+async fn runs(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    match MemoryStore::open(&state.paths.database).and_then(|store| store.list_runs(20)) {
+        Ok(runs) => Json(json!({ "runs": runs })),
+        Err(error) => Json(json!({ "runs": [], "error": error.to_string() })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RunRequest {
+    pub task: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub mode: Option<AgentMode>,
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub resume: Option<String>,
+    #[serde(default)]
+    pub verification_commands: Vec<String>,
+    #[serde(default)]
+    pub max_iterations: Option<u32>,
+}
+
+async fn run(State(state): State<ServerState>, Json(body): Json<RunRequest>) -> Response {
+    match execute_run(state, body).await {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+async fn execute_run(state: ServerState, body: RunRequest) -> TvResult<RunReport> {
+    let workspace = body
+        .workspace
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut config = state.config.clone();
+    if !state.allow_writes {
+        config.security.permission = tv_core::models::PermissionLevel::ReadOnly;
+        config.execution.approval = ApprovalMode::Deny;
+    }
+    let approver: Arc<dyn Approver> = if state.allow_writes {
+        state.approver.clone()
+    } else {
+        Arc::new(AutoApprover { allow: false })
+    };
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths: state.paths,
+        workspace,
+        profile: body
+            .profile
+            .unwrap_or_else(|| state.config.default_profile.clone()),
+        approver,
+    })
+    .await?;
+    let mut options = RunOptions::new(body.task);
+    options.mode = body.mode;
+    options.session_id = body.session_id;
+    options.resume = body.resume;
+    options.verification_commands = body.verification_commands;
+    options.max_iterations = body.max_iterations;
+    runtime.run(options).await
+}
+
+#[derive(Debug)]
+struct ApiError(TvError);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self.0 {
+            TvError::NotFound(_) => StatusCode::NOT_FOUND,
+            TvError::Policy(_) | TvError::Config(_) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApiInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub endpoints: Vec<&'static str>,
+}
+
+pub fn api_info() -> ApiInfo {
+    ApiInfo {
+        name: "techverse-agent",
+        version: tv_core::VERSION,
+        endpoints: vec![
+            "/health",
+            "/v1/status",
+            "/v1/models",
+            "/v1/agents",
+            "/v1/runs",
+            "/v1/run",
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn health_is_public() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let paths = Paths::for_home(temp.path());
+        let state = ServerState {
+            config,
+            paths,
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: Some("secret".into()),
+            allow_writes: false,
+        };
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    async fn mock_model() -> String {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(_body): Json<Value>| async move {
+                Json(json!({
+                    "model": "mock",
+                    "choices": [{"message": {"role": "assistant", "content": "api answer"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_returns_a_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_url = mock_model().await;
+        let mut config = Config::default();
+        config.providers.insert(
+            "mock".into(),
+            tv_core::config::ProviderConfig {
+                kind: tv_core::models::ProviderKind::Openai,
+                base_url,
+                api_key_env: None,
+                headers: Default::default(),
+                organization: None,
+                timeout_seconds: 10,
+                enabled: true,
+            },
+        );
+        config.models.push(tv_core::config::ModelConfig {
+            provider: "mock".into(),
+            id: "mock".into(),
+            display_name: "Mock".into(),
+            context_window: 32_000,
+            max_output_tokens: 1024,
+            tools: true,
+            ..Default::default()
+        });
+        let paths = Paths::for_home(temp.path().join("home"));
+        paths.ensure().unwrap();
+        let state = ServerState {
+            config,
+            paths,
+            approver: Arc::new(AutoApprover { allow: true }),
+            token: None,
+            allow_writes: false,
+        };
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"task":"say hi"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["answer"], "api answer");
+    }
+}
