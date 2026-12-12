@@ -223,6 +223,10 @@ pub enum SkillCommand {
     Inspect {
         name: String,
     },
+    /// Search installed skills by name, description or body.
+    Search {
+        query: String,
+    },
     /// Validate a local skill file without installing it.
     Validate {
         path: PathBuf,
@@ -245,6 +249,10 @@ pub enum McpCommand {
         name: String,
     },
     Test {
+        name: String,
+    },
+    /// Show configuration and discovered tools for one server.
+    Inspect {
         name: String,
     },
 }

@@ -84,6 +84,7 @@ tv skill list
 tv skill install ./skills/rust-verification
 tv skill remove rust-verification
 tv skill inspect rust-verification
+tv skill search verification
 tv skill validate ./path/SKILL.md
 ```
 
@@ -97,6 +98,7 @@ tv mcp list
 tv mcp add filesystem --command npx --arg -y --arg @modelcontextprotocol/server-filesystem --arg .
 tv mcp add remote --url http://127.0.0.1:9001/mcp
 tv mcp test filesystem
+tv mcp inspect filesystem
 tv mcp remove filesystem
 ```
 

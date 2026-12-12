@@ -837,6 +837,28 @@ fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) -> TvR
             }
             Ok(0)
         }
+        SkillCommand::Search { query } => {
+            let needle = query.to_ascii_lowercase();
+            let matches: Vec<_> = registry
+                .list()
+                .iter()
+                .filter(|skill| {
+                    skill.name.to_ascii_lowercase().contains(&needle)
+                        || skill.description.to_ascii_lowercase().contains(&needle)
+                        || skill.body.to_ascii_lowercase().contains(&needle)
+                })
+                .collect();
+            if json_output {
+                print_json(&matches)?;
+            } else if matches.is_empty() {
+                println!("no installed skill matches `{query}`");
+            } else {
+                for skill in matches {
+                    println!("{:<24} {}", skill.name, skill.description);
+                }
+            }
+            Ok(0)
+        }
         SkillCommand::Validate { path } => {
             let skill = tv_runtime::skills::parse_skill(&path, "validation")?;
             println!("valid skill: {} — {}", skill.name, skill.description);
@@ -916,6 +938,25 @@ async fn mcp_command(
                 print_json(&json!({"server": name, "result": result}))?;
             } else {
                 println!("{result}");
+            }
+            Ok(0)
+        }
+        McpCommand::Inspect { name } => {
+            let server = config
+                .mcp_servers
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| TvError::NotFound(format!("MCP server `{name}`")))?;
+            let mut client = tv_runtime::mcp::McpClient::connect(&name, &server).await?;
+            let tools = client.list_tools().await?;
+            if json_output {
+                print_json(&json!({"server": name, "config": server, "tools": tools}))?;
+            } else {
+                println!("server: {name}");
+                println!("transport: {}", server.transport);
+                for tool in tools {
+                    println!("  {:<28} {}", tool.name, tool.description);
+                }
             }
             Ok(0)
         }

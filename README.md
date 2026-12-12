@@ -101,6 +101,18 @@ cargo build --release
 cargo install --path crates/tv-cli
 ```
 
+Or use the repository installer:
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File scripts/install.ps1
+```
+
+```bash
+# Linux/macOS
+./scripts/install.sh
+```
+
 Windows PowerShell:
 
 ```powershell
