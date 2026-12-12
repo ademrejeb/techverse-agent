@@ -11,13 +11,13 @@ These are measured results, not targets or estimates. Environment:
 `target/release/tv.exe --version`, seven PowerShell `Measure-Command` runs:
 
 ```text
-13.6 ms
-11.6 ms
+14.0 ms
+10.8 ms
+10.8 ms
+11.5 ms
 12.1 ms
-12.1 ms
-12.2 ms
-11.6 ms
-12.0 ms
+11.3 ms
+11.2 ms
 ```
 
 This is process startup plus argument parsing; it does not load providers or
@@ -28,7 +28,7 @@ connect to a model.
 `cargo run --release -p tv-core --example context_bench`:
 
 ```text
-context_bench: 10000 messages in, 288 kept, 9714 dropped, 20399 tokens used / 20400 budget, 458.2µs
+context_bench: 10000 messages in, 288 kept, 9714 dropped, 20399 tokens used / 20400 budget, 350.7µs
 ```
 
 The debug build measured `715.2µs`. The benchmark measures context budgeting and
