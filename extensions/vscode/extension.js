@@ -6,6 +6,10 @@ function executable() {
   return vscode.workspace.getConfiguration('tv').get('executable', 'tv');
 }
 
+function tricsExecutable() {
+  return vscode.workspace.getConfiguration('tv').get('tricsExecutable', 'trics');
+}
+
 function workspaceCwd() {
   const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
   return folder ? folder.uri.fsPath : undefined;
@@ -106,14 +110,100 @@ function startServer() {
   terminal.sendText(`${executable()} serve --allow-writes`, true);
 }
 
+
+function runTricsJson(args) {
+  return new Promise((resolve, reject) => {
+    cp.execFile(tricsExecutable(), args, { cwd: workspaceCwd(), maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(stderr || error.message));
+        return;
+      }
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (parseError) {
+        reject(new Error(`TRICS returned invalid JSON: ${parseError.message}`));
+      }
+    }).on('error', reject);
+  });
+}
+
+const diagnostics = vscode.languages.createDiagnosticCollection('techverse-trics');
+
+function diagnosticSeverity(value) {
+  switch (String(value).toLowerCase()) {
+    case 'critical':
+    case 'high':
+      return vscode.DiagnosticSeverity.Error;
+    case 'medium':
+      return vscode.DiagnosticSeverity.Warning;
+    default:
+      return vscode.DiagnosticSeverity.Information;
+  }
+}
+
+async function refreshDiagnostics() {
+  const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+  if (!folder) {
+    vscode.window.showWarningMessage('Open a folder before refreshing TRICS diagnostics.');
+    return;
+  }
+  try {
+    const analysis = await runTricsJson(['--format', 'json', 'editor']);
+    const byFile = new Map();
+    for (const item of analysis.diagnostics || []) {
+      if (item.suppressed || !item.file) continue;
+      const uri = vscode.Uri.joinPath(folder.uri, item.file);
+      const line = Math.max(0, (item.line || 1) - 1);
+      const column = Math.max(0, (item.column || 1) - 1);
+      const range = new vscode.Range(line, column, line, column + 1);
+      const diagnostic = new vscode.Diagnostic(
+        range,
+        `${item.rule_id || item.engine}: ${item.message}${item.remediation ? ' Remediation: ' + item.remediation : ''}`,
+        diagnosticSeverity(item.severity)
+      );
+      diagnostic.source = 'TRICS / ' + (item.engine || 'guard');
+      diagnostic.code = item.rule_id;
+      const key = uri.toString();
+      if (!byFile.has(key)) byFile.set(key, []);
+      byFile.get(key).push(diagnostic);
+    }
+    diagnostics.clear();
+    for (const [key, items] of byFile) diagnostics.set(vscode.Uri.parse(key), items);
+    const count = Array.from(byFile.values()).reduce((sum, items) => sum + items.length, 0);
+    vscode.window.showInformationMessage(`TRICS diagnostics refreshed: ${count} finding(s).`);
+  } catch (error) {
+    vscode.window.showErrorMessage(`TRICS diagnostics failed: ${error.message}`);
+  }
+}
+
+async function showImpact() {
+  const editor = vscode.window.activeTextEditor;
+  const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+  if (!editor || !folder) {
+    vscode.window.showWarningMessage('Open a file in a workspace first.');
+    return;
+  }
+  const relative = vscode.workspace.asRelativePath(editor.document.uri, false);
+  try {
+    const impact = await runTricsJson(['--format', 'json', 'atlas', 'impact', '--file', relative]);
+    const document = await vscode.workspace.openTextDocument({ content: JSON.stringify(impact, null, 2), language: 'json' });
+    await vscode.window.showTextDocument(document, { preview: true });
+  } catch (error) {
+    vscode.window.showErrorMessage(`TRICS impact failed: ${error.message}`);
+  }
+}
+
 function activate(context) {
   context.subscriptions.push(
+    diagnostics,
     vscode.commands.registerCommand('tv.runTask', () => runTask(false)),
     vscode.commands.registerCommand('tv.planTask', () => runTask(true)),
     vscode.commands.registerCommand('tv.showStatus', showStatus),
     vscode.commands.registerCommand('tv.doctor', doctor),
     vscode.commands.registerCommand('tv.showModels', showModels),
     vscode.commands.registerCommand('tv.openConfig', openConfig),
+    vscode.commands.registerCommand('tv.refreshDiagnostics', refreshDiagnostics),
+    vscode.commands.registerCommand('tv.showImpact', showImpact),
     vscode.commands.registerCommand('tv.startServer', startServer)
   );
 }

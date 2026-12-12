@@ -60,6 +60,7 @@ tv run "task" --yes                 # explicit non-interactive approval
 tv run "task" --verify "cargo test" --verify "cargo clippy"
 tv run --resume <session-id>        # continue with the session's last user task
 tv run "task" --session <id>        # explicit session id
+tv run --stream "task"              # stream model deltas when supported
 tv plan "task"                      # read-only plan mode
 ```
 
@@ -67,7 +68,8 @@ Exit codes: `0` completed, `1` failed/verification failed/budget exceeded,
 `2` CLI usage error (from clap).
 
 `--json` prints the full `RunReport`, including model, usage, context stats,
-verification results and status.
+verification results and status. `--stream` prints deltas to stdout and falls
+back to a normal response when the provider does not implement streaming.
 
 ## Chat
 
@@ -82,14 +84,18 @@ tv chat [--profile engineer] [--workspace PATH] [--session ID] [--yes]
 ```bash
 tv skill list
 tv skill install ./skills/rust-verification
+tv skill install --git https://github.com/example/skills --ref main
+tv skill update rust-verification
 tv skill remove rust-verification
 tv skill inspect rust-verification
 tv skill search verification
 tv skill validate ./path/SKILL.md
 ```
 
-Installation is local-only in this version. Remote registry/version pinning is a
-roadmap item.
+Local installs copy the whole skill directory, including `references/` and
+other non-executed assets. Git installs also record provenance and support
+`tv skill update`. A searchable remote registry and signature policy are not
+implemented.
 
 ## MCP
 
@@ -129,6 +135,21 @@ tv replay local
 
 `list`/`inspect` use the collector when available; `local` lists JSONL fallback
 recordings written by `tv`.
+
+## Evaluation and integrations
+
+```bash
+tv eval                       # offline harness invariant checks
+tv eval --json                # machine-readable checks
+tv integrations               # adapter availability
+tv integrations --probe       # execute read-only capability/status probes
+```
+
+`--probe` calls Vaulta capabilities, TRICS status (in the current workspace) and
+Replay health. It returns nonzero if an enabled integration fails.
+
+`tv eval` is not a model-quality benchmark. It checks config, storage, context
+task preservation, path policy, redaction, tool registry and skill loading.
 
 ## Configuration
 

@@ -4,7 +4,7 @@
 
 | Protocol | Used by | Chat | Tools | Model listing | Streaming |
 |---|---|---|---|---|---|
-| OpenAI-compatible | OpenAI and most presets | yes | yes | `GET /models` | SSE transport implemented; runtime is non-streaming |
+| OpenAI-compatible | OpenAI and most presets | yes | yes | `GET /models` | SSE supported; CLI `--stream` |
 | Anthropic Messages | Anthropic | yes | yes | `GET /v1/models` | no |
 | Ollama native | Ollama | yes | yes (model-dependent) | `GET /api/tags` | no |
 
@@ -121,7 +121,7 @@ roadmap items, not implemented features.
 
 ## Limitations
 
-- Streaming is exposed by the OpenAI transport but not consumed by the CLI.
+- Streaming is OpenAI-compatible SSE; Anthropic/Ollama transports do not stream yet.
 - Provider tokenizers are not used; token counts are conservative estimates.
 - Pricing is metadata, not a live billing source.
 - OAuth-based providers (Vertex, Bedrock, some gateways) need external setup.

@@ -14,6 +14,16 @@ pub struct Skill {
     pub source: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SkillSource {
+    kind: String,
+    url: String,
+    #[serde(default)]
+    reference: String,
+}
+
+const SOURCE_FILE: &str = ".tv-skill-source.json";
+
 #[derive(Debug, Clone, Default)]
 pub struct SkillRegistry {
     skills: Vec<Skill>,
@@ -111,32 +121,114 @@ impl SkillRegistry {
     }
 
     pub fn install_local(&mut self, source: &Path, destination: &Path) -> TvResult<Skill> {
-        let skill_file = if source.is_dir() {
-            source.join("SKILL.md")
+        let (skill_file, source_dir) = if source.is_dir() {
+            (source.join("SKILL.md"), Some(source))
         } else {
-            source.to_path_buf()
+            (source.to_path_buf(), None)
         };
         let skill = parse_skill(&skill_file, "installed")?;
         let target_dir = destination.join(&skill.name);
-        std::fs::create_dir_all(&target_dir)?;
+        if let Some(source_dir) = source_dir {
+            copy_dir(source_dir, &target_dir)?;
+        } else {
+            std::fs::create_dir_all(&target_dir)?;
+            std::fs::copy(&skill_file, target_dir.join("SKILL.md"))?;
+        }
         let target = target_dir.join("SKILL.md");
-        std::fs::copy(&skill_file, &target)?;
         let installed = Skill {
             path: target,
-            source: "installed".into(),
+            source: format!("local:{}", source.display()),
             ..skill
         };
-        if let Some(existing) = self
-            .skills
-            .iter_mut()
-            .find(|item| item.name == installed.name)
-        {
-            *existing = installed.clone();
+        self.upsert(installed.clone());
+        Ok(installed)
+    }
+
+    pub fn install_git(
+        &mut self,
+        url: &str,
+        reference: &str,
+        destination: &Path,
+    ) -> TvResult<Vec<Skill>> {
+        let temp = std::env::temp_dir().join(format!("tv-skill-{}", uuid::Uuid::new_v4()));
+        let mut clone = std::process::Command::new("git");
+        clone.arg("clone").arg("--depth").arg("1");
+        if !reference.trim().is_empty() {
+            clone.arg("--branch").arg(reference);
+        }
+        clone.arg(url).arg(&temp);
+        let output = clone
+            .output()
+            .map_err(|error| TvError::Config(format!("cannot run git: {error}")))?;
+        if !output.status.success() {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(TvError::Config(format!(
+                "git clone failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let skill_files = find_skill_files(&temp)?;
+        if skill_files.is_empty() {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(TvError::Config(format!("no SKILL.md found in {url}")));
+        }
+        let mut installed = Vec::new();
+        for skill_file in skill_files {
+            if let Some(parent) = skill_file.parent() {
+                let mut skill = self.install_local(parent, destination)?;
+                let source = SkillSource {
+                    kind: "git".into(),
+                    url: url.into(),
+                    reference: reference.into(),
+                };
+                let installed_dir = destination.join(&skill.name);
+                std::fs::create_dir_all(&installed_dir)?;
+                std::fs::write(
+                    installed_dir.join(SOURCE_FILE),
+                    serde_json::to_vec_pretty(&source)?,
+                )?;
+                skill.source = format!("git:{url}@{reference}");
+                self.upsert(skill.clone());
+                installed.push(skill);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&temp);
+        Ok(installed)
+    }
+
+    pub fn update_git(&mut self, name: &str, destination: &Path) -> TvResult<Skill> {
+        let existing = self
+            .get(name)
+            .cloned()
+            .ok_or_else(|| TvError::NotFound(format!("skill `{name}`")))?;
+        let metadata_path = existing
+            .path
+            .parent()
+            .map(|parent| parent.join(SOURCE_FILE))
+            .ok_or_else(|| TvError::Config(format!("skill `{name}` has no source directory")))?;
+        let source: SkillSource = serde_json::from_slice(&std::fs::read(&metadata_path)?)
+            .map_err(|error| TvError::Config(format!("invalid skill provenance: {error}")))?;
+        if source.kind != "git" {
+            return Err(TvError::Config(format!(
+                "skill `{name}` was not installed from git"
+            )));
+        }
+        let installed = self.install_git(&source.url, &source.reference, destination)?;
+        installed
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .ok_or_else(|| {
+                TvError::NotFound(format!("skill `{name}` no longer exists in {}", source.url))
+            })
+    }
+
+    fn upsert(&mut self, skill: Skill) {
+        if let Some(existing) = self.skills.iter_mut().find(|item| item.name == skill.name) {
+            *existing = skill;
         } else {
-            self.skills.push(installed.clone());
+            self.skills.push(skill);
         }
         self.skills.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(installed)
     }
 
     pub fn remove(&mut self, name: &str) -> TvResult<bool> {
@@ -155,6 +247,49 @@ impl SkillRegistry {
         }
         Ok(true)
     }
+}
+
+fn copy_dir(source: &Path, target: &Path) -> TvResult<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy() == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = target.join(&name);
+        if entry.file_type()?.is_dir() {
+            copy_dir(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_skill_files(root: &Path) -> TvResult<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) -> TvResult<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                if entry.file_name().to_string_lossy() != ".git" {
+                    walk(&path, found)?;
+                }
+            } else if entry.file_name().to_string_lossy() == "SKILL.md" {
+                found.push(path);
+            }
+        }
+        Ok(())
+    }
+    if root.join("SKILL.md").is_file() {
+        found.push(root.join("SKILL.md"));
+    } else {
+        walk(root, &mut found)?;
+    }
+    Ok(found)
 }
 
 pub fn parse_skill(path: &Path, source: &str) -> TvResult<Skill> {
@@ -238,5 +373,82 @@ mod tests {
         let registry = SkillRegistry::new(vec![skill]);
         assert_eq!(registry.active(&[], "fix the rust test", 1).len(), 1);
         assert_eq!(registry.active(&[], "write documentation", 1).len(), 0);
+    }
+
+    #[test]
+    fn git_install_and_update_use_recorded_provenance() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: git-skill\ndescription: git test\n---\n\nBody.\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&source)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-b", "main"]).status.success());
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-m",
+            "skill"
+        ])
+        .status
+        .success());
+        let mut registry = SkillRegistry::default();
+        let installed = registry
+            .install_git(
+                source.to_string_lossy().as_ref(),
+                "main",
+                &temp.path().join("installed"),
+            )
+            .unwrap();
+        assert_eq!(installed[0].name, "git-skill");
+        assert!(installed[0]
+            .path
+            .parent()
+            .unwrap()
+            .join(".tv-skill-source.json")
+            .exists());
+        let updated = registry
+            .update_git("git-skill", &temp.path().join("installed"))
+            .unwrap();
+        assert_eq!(updated.name, "git-skill");
+    }
+
+    #[test]
+    fn local_install_copies_reference_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(source.join("references")).unwrap();
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: copy-test\ndescription: test\n---\n\nBody.\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("references/guide.md"), "reference").unwrap();
+        let destination = temp.path().join("installed");
+        let mut registry = SkillRegistry::default();
+        let skill = registry.install_local(&source, &destination).unwrap();
+        assert!(skill.path.exists());
+        assert!(destination.join("copy-test/references/guide.md").exists());
+        assert_eq!(registry.list().len(), 1);
     }
 }

@@ -21,6 +21,12 @@ success response.
   catalog.
 - Agent loop with bounded iterations/tool calls/tokens/cost, approvals,
   verification, retry/escalation and persisted reports/sessions/events.
+- SSE streaming through the provider runtime, `tv run --stream` and `POST /v1/run/stream`.
+- Offline `tv eval` invariant checks and `tv integrations --probe`.
+- Live Vaulta/TRICS probe script (`scripts/smoke-integrations.ps1`).
+- Local and git skill installation with update provenance.
+- TRICS editor diagnostics and Atlas impact commands in the VS Code client.
+- Suite launcher card, `/agent` console/proxy, health probe and start/stop scripts.
 - Tools: filesystem read/list/search/write, git status/diff, executable+args
   command runner, skills, Vaulta/TRICS/TechVerse/Replay adapters, MCP proxies.
 - Skills: `SKILL.md` frontmatter, local install/remove/validate, lazy bodies.
@@ -38,7 +44,7 @@ success response.
 ```text
 cargo fmt --all --check          # clean
 cargo clippy --workspace --all-targets --all-features  # clean
-cargo test --workspace           # 36 tests passed
+cargo test --workspace           # 42 tests passed
 cargo build --release -p tv-cli  # success
 cargo run -p tv-core --example context_bench
 ```
@@ -51,19 +57,18 @@ token usage and verifies that the run/report/recording were persisted.
 
 ### Not implemented / honest gaps
 
-- Runtime streaming (the OpenAI transport has SSE parsing, but the agent loop is
-  non-streaming).
 - Embedding/vector semantic memory; no claim of semantic search.
 - Prompt caching, KV cache, speculative decoding, hardware profiling.
-- Automated eval/benchmark suite for model quality.
+- Model-quality/trajectory eval; `tv eval` only checks offline harness invariants.
+- Full live smoke of Vaulta search and TRICS impact/guard (the probe script
+  checks capabilities/status; the workspace binaries are available).
 - MCP OAuth, resources/prompts/sampling, resumable HTTP sessions.
 - OS-level sandbox; policy is process-level.
-- Skill registry install/update from remote registries; only local install.
-- VS Code diagnostics backed by TRICS; the extension is a thin CLI/terminal
-  client.
-- Live smoke tests against installed Vaulta/TRICS/Replay binaries; their JSON
-  contracts are tested, but the binaries were not present in this build
-  environment.
+- Remote skill registry discovery beyond direct git URLs.
+- VS Code extension is not marketplace-packaged; diagnostics require local TRICS.
+- Live adapter probe against the workspace Vaulta/TRICS binaries passed;
+  `scripts/smoke-integrations.ps1` reproduces it. Replay collector was not
+  running for the probe.
 - Live provider tests; no API keys were used. Provider parsing is tested against
   mock HTTP servers.
 
@@ -80,10 +85,10 @@ token usage and verifies that the run/report/recording were persisted.
 
 ### Next concrete tasks
 
-1. Add streaming events to the runtime/API and a streaming CLI mode.
+1. Add approval callbacks and resumable tool calls to the streaming API.
 2. Add provider tokenizer adapters and prompt-cache prefix management.
-3. Add a trajectory/eval harness with mock and optional live model runs.
-4. Add live contract tests for Vaulta/TRICS/Replay when binaries are installed.
+3. Extend `tv eval` into a trajectory/eval harness with optional live model runs.
+4. Add live Vaulta search/TRICS impact tests (probe already covers status).
 5. Add TRICS editor diagnostics to the VS Code extension.
 6. Add optional OS sandbox backends.
 7. Add retention/pruning for events and recordings.

@@ -10,12 +10,12 @@ use uuid::Uuid;
 use tv_core::config::{ApprovalMode, Config};
 use tv_core::events::{redact, EventEnvelope, RunEvent};
 use tv_core::models::{
-    AgentMode, ChatRequest, ContextReport, Message, ModelProfile, Role, RunReport, SessionState,
-    TaskKind, ToolCall, ToolDefinition, ToolResult, Usage, VerificationResult,
+    AgentMode, ChatRequest, ChatResponse, ContextReport, Message, ModelProfile, Role, RunReport,
+    SessionState, TaskKind, ToolCall, ToolDefinition, ToolResult, Usage, VerificationResult,
 };
 use tv_core::policy::WorkspacePolicy;
 use tv_core::token::{self, ContextBudget, ContextInput};
-use tv_core::{Paths, Router, TvError, TvResult};
+use tv_core::{Paths, Provider, Router, StreamEvent, TvError, TvResult};
 use tv_integrations::replay::{events_from_envelopes, LocalRecorder};
 use tv_integrations::{Integrations, ReplayAdapter};
 use tv_memory::MemoryStore;
@@ -41,6 +41,9 @@ pub struct RunOptions {
     pub resume: Option<String>,
     pub verification_commands: Vec<String>,
     pub max_iterations: Option<u32>,
+    /// When present, the runtime streams model content/tool events to this
+    /// sink and still returns a complete ChatResponse to the state machine.
+    pub stream_sink: Option<tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
 }
 
 impl RunOptions {
@@ -52,6 +55,7 @@ impl RunOptions {
             resume: None,
             verification_commands: Vec::new(),
             max_iterations: None,
+            stream_sink: None,
         }
     }
 }
@@ -336,8 +340,15 @@ impl AgentRuntime {
             };
             let mut response = None;
             let mut last_error = None;
+            let stream_sink = options.stream_sink.clone();
             for attempt in 0..=self.config.execution.max_retries {
-                match provider.chat(request.clone()).await {
+                let result = if let Some(sink) = &stream_sink {
+                    self.complete_stream(provider.clone(), request.clone(), sink.clone())
+                        .await
+                } else {
+                    provider.chat(request.clone()).await
+                };
+                match result {
                     Ok(value) => {
                         response = Some(value);
                         break;
@@ -599,6 +610,66 @@ impl AgentRuntime {
             ));
         }
         prompt
+    }
+
+    async fn complete_stream(
+        &self,
+        provider: std::sync::Arc<dyn Provider>,
+        request: ChatRequest,
+        sink: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
+    ) -> TvResult<ChatResponse> {
+        let model_id = request.model.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let task_provider = provider.clone();
+        let task_request = request.clone();
+        let task =
+            tokio::spawn(async move { task_provider.stream_chat(task_request, sender).await });
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut calls = Vec::new();
+        let mut usage = Usage::default();
+        while let Some(event) = receiver.recv().await {
+            match &event {
+                StreamEvent::Delta { content: delta } => content.push_str(delta),
+                StreamEvent::Reasoning { content: delta } => reasoning.push_str(delta),
+                StreamEvent::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => calls.push(ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                }),
+                StreamEvent::Done { usage: final_usage } => usage = *final_usage,
+            }
+            let _ = sink.send(event);
+        }
+        let result = task
+            .await
+            .map_err(|error| TvError::Provider(format!("streaming task failed: {error}")))?;
+        if let Err(error) = result {
+            if matches!(error, TvError::Unsupported(_)) {
+                return provider.chat(request).await;
+            }
+            return Err(error);
+        }
+        Ok(ChatResponse {
+            model: model_id,
+            message: Message {
+                role: Role::Assistant,
+                content,
+                tool_calls: calls,
+                ..Default::default()
+            },
+            usage,
+            finish_reason: None,
+            reasoning: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+        })
     }
 
     fn select_model(

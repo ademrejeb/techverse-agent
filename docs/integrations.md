@@ -145,11 +145,24 @@ tv run "review the auth change; use TRICS impact, then suggest focused tests" \
 The model can call `trics_impact`, `vaulta_search`, `read_file`, etc. Every
 result is evidence; the final report must state what was actually run.
 
+## Live smoke
+
+With the workspace Vaulta/TRICS release binaries built:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/smoke-integrations.ps1
+```
+
+It uses temporary `VAULTA_HOME`/`TRICS_HOME` directories, initializes/indexes a
+throwaway TRICS project, and calls `tv integrations --probe`. It never touches
+the real command/analysis databases.
+
 ## Environment checklist
 
 ```bash
 tv doctor
 tv provider test <name>
+tv integrations --probe
 trics --format json status
 vaulta --json doctor
 curl -s http://127.0.0.1:7432/api/v1/health

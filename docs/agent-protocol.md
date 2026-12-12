@@ -82,5 +82,8 @@ status/models/config. It does not duplicate analysis or tool execution.
 ## Compatibility
 
 The API is versioned by path (`/v1`) and is intentionally local. It is not a
-multi-user service. A future protocol version can add streaming events and
-approval callbacks; neither is implemented yet.
+multi-user service. The suite console adds a separate optional
+`TECHVERSE_AGENT_UI_TOKEN` gate; it is not part of this API contract. CLI and HTTP streaming are implemented; approval callbacks and replay
+controls over HTTP are not yet implemented. The suite launcher proxies
+`/api/agent/status` and `/api/agent/run` to this API and keeps the token
+server-side.

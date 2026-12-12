@@ -40,19 +40,21 @@ runtime as the product:
 | OpenAI-compatible provider, Anthropic, Ollama | Implemented | provider unit tests with a mock HTTP server |
 | Model discovery, registry, routing, escalation | Implemented | router tests + live provider discovery command |
 | Agent state loop, context budgets, tool loop | Implemented | end-to-end test with a mock model |
+| Streaming CLI + SSE API (SSE providers) | Implemented | provider/runtime/CLI/server streaming tests |
+| Offline harness eval | Implemented | `tv eval`, CLI smoke test |
 | Workspace tools (read/list/search/write/run/git) | Implemented | tool tests |
 | Approval policy and path safety | Implemented | policy/tool tests |
-| Skills (`SKILL.md` frontmatter, lazy load) | Implemented | skill parser/selection test |
+| Skills (`SKILL.md` frontmatter, lazy load, local/git install, update) | Implemented | skill parser/install tests |
 | MCP stdio + HTTP (initialize, tools/list, tools/call) | Implemented | HTTP MCP integration test |
-| Vaulta adapter (read-only search/show/list) | Implemented | contract parsing test |
-| TRICS adapter (status/editor/search/impact) | Implemented | contract parsing test |
+| Vaulta adapter (read-only search/show/list) | Implemented | contract parsing test + live probe |
+| TRICS adapter (status/editor/search/impact) | Implemented | contract parsing test + live probe |
 | Replay adapter (event ingest + local fallback) | Implemented | HTTP ingest test |
 | TechVerse `tech-debt` adapter | Implemented, optional | JSON contract parsing test |
 | CLI (`init`, `doctor`, `run`, `plan`, `chat`, providers, models, skills, MCP, memory, replay, config, serve) | Implemented | CLI offline smoke test |
 | Local HTTP API for editors | Implemented | server health test |
 | Read-only Ratatui dashboard | Implemented | `cargo check`; terminal UI not automated |
-| VS Code thin client | Implemented (plain JS) | static extension; no marketplace package |
-| Streaming runtime, embeddings, eval/benchmarks, prompt caching | Not implemented | roadmap |
+| VS Code thin client + TRICS diagnostics/impact | Implemented (plain JS) | static extension; diagnostics map TRICS editor protocol |
+| Embeddings, model-quality eval/benchmarks, prompt caching | Not implemented | roadmap; offline invariant eval exists |
 
 Nothing in the repository is a mock success response. Unavailable integrations
 fail explicitly and are reported as unavailable.
@@ -186,6 +188,7 @@ tv provider add custom --name my-gateway --base-url http://127.0.0.1:9000/v1
 
 ```bash
 tv run "add a regression test for the empty-input path" --workspace . --profile tester --verify "cargo test"
+tv run --stream "explain the failing parser path" --profile debugger
 ```
 
 Writes and shell commands require approval unless `--yes` is passed. Plan and
@@ -208,6 +211,8 @@ tv chat --profile engineer
 ```bash
 tv status
 tv doctor
+tv eval                 # offline harness invariant checks, not model quality
+tv integrations --probe # Vaulta/TRICS/Replay live adapter probe
 tv --json status
 tv agent list
 tv agent inspect security
@@ -292,6 +297,8 @@ Run the narrowest relevant test first...
 
 ```bash
 tv skill install ./skills/rust-verification
+tv skill install --git https://github.com/example/skills --ref main
+tv skill update rust-verification
 tv skill list
 tv skill inspect rust-verification
 tv skill validate ./path/SKILL.md
@@ -366,6 +373,14 @@ Endpoints: `GET /health`, `GET /v1/status`, `GET /v1/models`, `GET /v1/agents`,
 [docs/agent-protocol.md](docs/agent-protocol.md) and
 [extensions/vscode](extensions/vscode).
 
+## Suite integration
+
+The launcher at `../suite` exposes a `TechVerse Agent` card and a proxied
+`/agent` console (`/api/agent/status`, `/api/agent/run`). The API remains a host
+process because tools execute against real workspace paths; the launcher
+container only probes `http://host.docker.internal:8787/health`. See
+`../suite/README.md` and `scripts/start-agent.cmd`.
+
 ## Development
 
 ```bash
@@ -388,28 +403,29 @@ More docs:
 - [docs/security.md](docs/security.md)
 - [docs/integrations.md](docs/integrations.md)
 - [docs/research.md](docs/research.md)
+- [docs/evaluation.md](docs/evaluation.md)
 - [docs/performance.md](docs/performance.md)
 - [DEVELOPMENT.md](DEVELOPMENT.md)
 
 ## Known limitations
 
-- The runtime is non-streaming; the OpenAI transport exposes SSE streaming but
-  the CLI does not yet consume it.
+- Streaming is implemented for providers with SSE; Anthropic/Ollama fall back
+  transparently to non-streaming. `POST /v1/run/stream` exposes SSE events.
 - No embedding/vector semantic search; memory uses SQLite FTS5 plus exact search.
 - No prompt/KV cache orchestration, speculative decoding or hardware profiler.
-- No automated evaluation/benchmark suite yet; performance numbers are not
-  fabricated.
+- `tv eval` checks harness invariants offline; it is not a model-quality or
+  trajectory benchmark. No LLM quality benchmark is claimed.
 - MCP supports stdio and basic HTTP JSON-RPC; OAuth and resumable HTTP sessions
   are not implemented.
-- The VS Code extension is a thin terminal/JSON client, not a diagnostics
-  provider.
+- The VS Code extension is a thin client; diagnostics and impact are delegated
+  to the read-only TRICS editor/Atlas protocol, not reimplemented.
 - Policy enforcement is process-level; a real OS sandbox is not included.
 - Provider presets are compatibility hints. Capabilities and pricing must be
   verified for the model you route to.
 
 ## Roadmap
 
-1. Streaming runtime and resumable tool calls.
+1. Resumable tool calls and approval callbacks in the streaming API.
 2. Provider-native structured outputs and prompt-cache prefixes.
 3. Local hardware profiler and model-fit recommendations.
 4. Skill registry install/update with provenance and signature checks.

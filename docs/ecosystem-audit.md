@@ -37,9 +37,10 @@ a machine-readable JSON surface and an agent-facing capability manifest at
 never mutates the knowledge base and never executes a retrieved command. Search
 results are evidence for the model, not instructions.
 
-**Limitations.** The adapter requires the `vaulta` binary. Contract parsing is
-tested; a live Vaulta binary was not available during the build, so live
-interoperability is a documented prerequisite, not a claimed test result.
+**Live check.** The workspace Vaulta release binary responded to
+`vaulta --json capabilities` through `tv integrations --probe` (11 commands).
+`scripts/smoke-integrations.ps1` reproduces this with temporary homes. Search/
+show contract parsing is unit-tested; a live search smoke is a follow-up.
 
 ## TRICS
 
@@ -66,9 +67,10 @@ Dockerfiles and IaC. The CLI exposes JSON and a read-only capability manifest.
 harness does not duplicate Atlas, Lens or Guard. TRICS is the open-source
 analysis path for the harness.
 
-**Limitations.** Requires the `trics` binary and a TRICS index for Atlas
-queries. Docker operations are read-only and optional. Contract parsing is
-tested; live TRICS/Docker behavior is not claimed as tested here.
+**Live check.** A temporary TRICS project was initialized and indexed; the
+workspace TRICS release binary returned `1 files, 1 symbols, 0 open findings`
+through `tv integrations --probe`. `scripts/smoke-integrations.ps1` reproduces
+it. Docker Lens live behavior remains environment-dependent.
 
 ## Replay
 

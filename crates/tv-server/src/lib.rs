@@ -1,6 +1,7 @@
 //! Local HTTP API for the VS Code extension and other thin clients. The Rust
 //! runtime owns all business logic; this crate only adapts HTTP to it.
 
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,17 +9,22 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
 use tv_core::config::{ApprovalMode, Config};
 use tv_core::models::{AgentMode, RunReport};
+use tv_core::StreamEvent;
 use tv_core::{Paths, TvError, TvResult};
 use tv_integrations::Integrations;
 use tv_memory::MemoryStore;
@@ -80,6 +86,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/agents", get(agents))
         .route("/v1/runs", get(runs))
         .route("/v1/run", post(run))
+        .route("/v1/run/stream", post(run_stream))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -181,7 +188,51 @@ async fn run(State(state): State<ServerState>, Json(body): Json<RunRequest>) -> 
     }
 }
 
+async fn run_stream(State(state): State<ServerState>, Json(body): Json<RunRequest>) -> Response {
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+    let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    tokio::spawn(async move {
+        let task =
+            tokio::spawn(async move { execute_run_with_sink(state, body, Some(event_tx)).await });
+        while let Some(event) = event_rx.recv().await {
+            let payload = serde_json::to_string(&event).unwrap_or_default();
+            if sse_tx
+                .send(Ok(Event::default().event("stream").data(payload)))
+                .is_err()
+            {
+                break;
+            }
+        }
+        match task.await {
+            Ok(Ok(report)) => {
+                let payload = serde_json::to_string(&report).unwrap_or_default();
+                let _ = sse_tx.send(Ok(Event::default().event("report").data(payload)));
+            }
+            Ok(Err(error)) => {
+                let payload = serde_json::json!({"error": error.to_string()}).to_string();
+                let _ = sse_tx.send(Ok(Event::default().event("error").data(payload)));
+            }
+            Err(error) => {
+                let payload =
+                    serde_json::json!({"error": format!("run task failed: {error}")}).to_string();
+                let _ = sse_tx.send(Ok(Event::default().event("error").data(payload)));
+            }
+        }
+    });
+    Sse::new(UnboundedReceiverStream::new(sse_rx))
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
 async fn execute_run(state: ServerState, body: RunRequest) -> TvResult<RunReport> {
+    execute_run_with_sink(state, body, None).await
+}
+
+async fn execute_run_with_sink(
+    state: ServerState,
+    body: RunRequest,
+    stream_sink: Option<tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+) -> TvResult<RunReport> {
     let workspace = body
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -211,6 +262,7 @@ async fn execute_run(state: ServerState, body: RunRequest) -> TvResult<RunReport
     options.resume = body.resume;
     options.verification_commands = body.verification_commands;
     options.max_iterations = body.max_iterations;
+    options.stream_sink = stream_sink;
     runtime.run(options).await
 }
 
@@ -360,5 +412,92 @@ mod run_tests {
         let report: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(report["status"], "completed");
         assert_eq!(report["answer"], "api answer");
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    async fn mock_stream() -> String {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\" stream\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn stream_endpoint_emits_deltas_and_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_url = mock_stream().await;
+        let mut config = Config::default();
+        config.providers.insert(
+            "mock".into(),
+            tv_core::config::ProviderConfig {
+                kind: tv_core::models::ProviderKind::Openai,
+                base_url,
+                api_key_env: None,
+                headers: Default::default(),
+                organization: None,
+                timeout_seconds: 10,
+                enabled: true,
+            },
+        );
+        config.models.push(tv_core::config::ModelConfig {
+            provider: "mock".into(),
+            id: "mock".into(),
+            display_name: "Mock".into(),
+            context_window: 32_000,
+            max_output_tokens: 1024,
+            tools: true,
+            ..Default::default()
+        });
+        let paths = Paths::for_home(temp.path().join("home"));
+        paths.ensure().unwrap();
+        let state = ServerState {
+            config,
+            paths,
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: None,
+            allow_writes: false,
+        };
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/run/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({"task":"stream"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("Hello stream"), "{body}");
+        assert!(body.contains("event: report"), "{body}");
+        assert!(body.contains("completed"), "{body}");
     }
 }

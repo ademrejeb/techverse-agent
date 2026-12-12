@@ -8,6 +8,7 @@ license.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true
+tokio-stream.workspace = true
 
 [dependencies]
 tv-core = { path = "../tv-core" }
@@ -23,3 +24,4 @@ tower-http.workspace = true
 tracing.workspace = true
 
 tower.workspace = true
+tokio-stream.workspace = true

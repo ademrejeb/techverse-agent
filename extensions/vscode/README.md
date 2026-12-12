@@ -22,7 +22,14 @@ Or copy this folder into your VS Code extensions directory. Ensure `tv` is on
 - **TV: Show Agent Status**, **TV: Show Models** and **TV: Show Configuration**
   call the CLI's JSON contract.
 - **TV: Doctor** runs diagnostics.
+- **TV: Refresh TRICS Diagnostics** runs the read-only `trics --format json
+  editor` protocol and publishes findings through the VS Code Diagnostics API.
+- **TV: Show Change Impact for Active File** runs TRICS Atlas impact and opens
+  the JSON report.
 - **TV: Start Local API Server** runs `tv serve --allow-writes`; the server is
   bound to loopback and can be protected by `TV_SERVER_TOKEN`.
+
+Set `tv.tricsExecutable` if `trics` is not on `PATH`. Diagnostics are delegated
+to TRICS; this extension never reimplements analysis.
 
 The local API is documented in `docs/agent-protocol.md`.

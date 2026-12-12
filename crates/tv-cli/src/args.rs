@@ -73,6 +73,12 @@ pub enum Command {
         #[command(subcommand)]
         command: MemoryCommand,
     },
+    /// Inspect and optionally probe ecosystem integrations.
+    Integrations {
+        /// Execute each adapter's read-only capability/health command.
+        #[arg(long)]
+        probe: bool,
+    },
     /// Inspect Replay recordings.
     Replay {
         #[command(subcommand)]
@@ -83,6 +89,8 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Run offline harness invariant checks (not a model-quality benchmark).
+    Eval,
     /// Start the local API used by editor integrations.
     Serve {
         /// Permit workspace writes and shell tools through the API.
@@ -121,6 +129,10 @@ pub struct RunArgs {
     /// Use a specific session id.
     #[arg(long)]
     pub session: Option<String>,
+    /// Print model deltas as they arrive. Streaming falls back to a normal
+    /// request when the provider does not support it.
+    #[arg(long)]
+    pub stream: bool,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -213,9 +225,16 @@ pub enum AgentCommand {
 #[derive(Debug, Subcommand)]
 pub enum SkillCommand {
     List,
-    /// Install a local skill directory or SKILL.md file.
+    /// Install a local skill directory, a SKILL.md file, or a git repository.
     Install {
-        source: PathBuf,
+        /// Local directory or SKILL.md path. Omit when using --git.
+        source: Option<PathBuf>,
+        /// Clone a git repository and install every SKILL.md found.
+        #[arg(long)]
+        git: Option<String>,
+        /// Git branch or tag (default: main).
+        #[arg(long, default_value = "main")]
+        reference: String,
     },
     Remove {
         name: String,
@@ -226,6 +245,10 @@ pub enum SkillCommand {
     /// Search installed skills by name, description or body.
     Search {
         query: String,
+    },
+    /// Update a git-installed skill from its recorded source.
+    Update {
+        name: String,
     },
     /// Validate a local skill file without installing it.
     Validate {

@@ -4,6 +4,7 @@ mod tui;
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -110,6 +111,10 @@ async fn execute(cli: Cli) -> TvResult<i32> {
         Some(Command::Skill { command }) => skill_command(command, &paths, json),
         Some(Command::Mcp { command }) => mcp_command(command, &config_path, &paths, json).await,
         Some(Command::Memory { command }) => memory_command(command, &paths, &cwd, json),
+        Some(Command::Integrations { probe }) => {
+            let config = load_merged(&config_path, &cwd)?;
+            integrations_command(&config, probe, &cwd, json).await
+        }
         Some(Command::Replay { command }) => {
             replay_command(command, &config_path, &paths, json).await
         }
@@ -124,6 +129,10 @@ async fn execute(cli: Cli) -> TvResult<i32> {
             )
             .await?;
             Ok(0)
+        }
+        Some(Command::Eval) => {
+            let config = load_merged(&config_path, &cwd)?;
+            eval_command(&config, &paths, json)
         }
         Some(Command::Tui) => {
             let config = load_merged(&config_path, &cwd)?;
@@ -204,6 +213,81 @@ impl ConfigDisplay for Config {
             .map(|paths| paths.config.display().to_string())
             .unwrap_or_else(|_| "unknown".into())
     }
+}
+
+fn eval_command(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
+    use tv_core::models::Message;
+    use tv_core::policy::WorkspacePolicy;
+    use tv_core::token::{build_context, ContextBudget, ContextInput};
+
+    let mut checks = Vec::new();
+    let config_ok = config.validate().is_ok();
+    checks.push(json!({"name":"config_valid","ok":config_ok,"detail":"configuration and profile references validate"}));
+    checks.push(json!({"name":"database_open","ok":MemoryStore::open(&paths.database).is_ok(),"detail":"local SQLite opens and initializes"}));
+
+    let budget = ContextBudget {
+        max_context: 4_000,
+        target_utilization: 0.7,
+        reserve_output: 400,
+    };
+    let context_ok = build_context(
+        ContextInput {
+            system: "system",
+            history: &[Message::user("history")],
+            task: Some("current task"),
+            tools: &[],
+            memories: &[],
+        },
+        &budget,
+    )
+    .map(|pack| {
+        pack.messages
+            .last()
+            .is_some_and(|message| message.content == "current task")
+    })
+    .unwrap_or(false);
+    checks.push(json!({"name":"context_preserves_task","ok":context_ok,"detail":"bounded context keeps the current task"}));
+
+    let temp = std::env::temp_dir().join(format!("tv-eval-policy-{}", std::process::id()));
+    std::fs::create_dir_all(&temp)?;
+    let policy = WorkspacePolicy::new(&temp, tv_core::models::PermissionLevel::ReadOnly);
+    let traversal_blocked = policy.ensure_read(Path::new("../escape")).is_err();
+    let _ = std::fs::remove_dir_all(&temp);
+    checks.push(json!({"name":"path_traversal_blocked","ok":traversal_blocked,"detail":"workspace policy rejects ../ escape"}));
+
+    let redacted = tv_core::events::redact("OPENAI_API_KEY=sk-abcdefghijklmnop");
+    checks.push(json!({"name":"secret_redaction","ok":!redacted.contains("sk-abcdefghijklmnop"),"detail":"common credential patterns are redacted"}));
+
+    let tool_names = tv_runtime::ToolRegistry::builtin().names();
+    checks.push(json!({"name":"tool_registry_nonempty","ok":tool_names.len() >= 10,"detail":format!("{} built-in tools", tool_names.len())}));
+
+    let skill_registry = SkillRegistry::load_dirs(std::slice::from_ref(&paths.skills))?;
+    checks.push(json!({"name":"skill_registry_loads","ok":true,"detail":format!("{} installed skill(s)", skill_registry.list().len())}));
+
+    let passed = checks
+        .iter()
+        .filter(|check| check["ok"].as_bool().unwrap_or(false))
+        .count();
+    let total = checks.len();
+    let ok = passed == total;
+    if json_output {
+        print_json(&json!({"passed": passed, "total": total, "ok": ok, "checks": checks}))?;
+    } else {
+        for check in &checks {
+            println!(
+                "{} {:<28} {}",
+                if check["ok"].as_bool().unwrap_or(false) {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                check["name"].as_str().unwrap_or(""),
+                check["detail"].as_str().unwrap_or("")
+            );
+        }
+        println!("\n{passed}/{total} checks passed");
+    }
+    Ok(if ok { 0 } else { 1 })
 }
 
 fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
@@ -671,8 +755,33 @@ async fn run_command(
     options.resume = args.resume;
     options.verification_commands = args.verify;
     options.max_iterations = args.max_steps;
+    let stream = args.stream && !json_output;
+    let saw_delta = Arc::new(AtomicBool::new(false));
+    let printer = if stream {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        options.stream_sink = Some(sender);
+        let saw = saw_delta.clone();
+        Some(tokio::spawn(async move {
+            let mut stdout = std::io::stdout();
+            while let Some(event) = receiver.recv().await {
+                if let tv_core::StreamEvent::Delta { content } = event {
+                    print!("{content}");
+                    stdout.flush().ok();
+                    saw.store(true, Ordering::Relaxed);
+                }
+            }
+        }))
+    } else {
+        None
+    };
     let report = runtime.run(options).await?;
-    render_report(&report, json_output)?;
+    if let Some(printer) = printer {
+        printer
+            .await
+            .map_err(|error| TvError::Config(error.to_string()))?;
+        println!();
+    }
+    render_report(&report, json_output, saw_delta.load(Ordering::Relaxed))?;
     Ok(if report.status == "completed" { 0 } else { 1 })
 }
 
@@ -746,7 +855,7 @@ async fn chat_command(
     Ok(0)
 }
 
-fn render_report(report: &RunReport, json_output: bool) -> TvResult<()> {
+fn render_report(report: &RunReport, json_output: bool, streamed: bool) -> TvResult<()> {
     if json_output {
         return print_json(report);
     }
@@ -763,7 +872,9 @@ fn render_report(report: &RunReport, json_output: bool) -> TvResult<()> {
         "context: {}/{} tokens, {} message(s) dropped",
         report.context.used_tokens, report.context.budget_tokens, report.context.dropped_messages
     );
-    println!("\n{}", report.answer);
+    if !streamed {
+        println!("\n{}", report.answer);
+    }
     if !report.verification.is_empty() {
         println!("\nverification:");
         for verification in &report.verification {
@@ -806,13 +917,39 @@ fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) -> TvR
             }
             Ok(0)
         }
-        SkillCommand::Install { source } => {
-            let skill = registry.install_local(&source, &paths.skills)?;
-            println!(
-                "installed skill `{}` at {}",
-                skill.name,
-                skill.path.display()
-            );
+        SkillCommand::Install {
+            source,
+            git,
+            reference,
+        } => {
+            if let Some(url) = git {
+                let installed = registry.install_git(&url, &reference, &paths.skills)?;
+                if json_output {
+                    print_json(&installed)?;
+                } else {
+                    for skill in installed {
+                        println!(
+                            "installed skill `{}` from {url} at {}",
+                            skill.name,
+                            skill.path.display()
+                        );
+                    }
+                }
+            } else {
+                let source = source.ok_or_else(|| {
+                    TvError::Config("provide a local source path or --git <url>".into())
+                })?;
+                let skill = registry.install_local(&source, &paths.skills)?;
+                if json_output {
+                    print_json(&skill)?;
+                } else {
+                    println!(
+                        "installed skill `{}` at {}",
+                        skill.name,
+                        skill.path.display()
+                    );
+                }
+            }
             Ok(0)
         }
         SkillCommand::Remove { name } => {
@@ -834,6 +971,15 @@ fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) -> TvR
                     "# {}\n\n{}\n\n{}",
                     skill.name, skill.description, skill.body
                 );
+            }
+            Ok(0)
+        }
+        SkillCommand::Update { name } => {
+            let skill = registry.update_git(&name, &paths.skills)?;
+            if json_output {
+                print_json(&skill)?;
+            } else {
+                println!("updated skill `{}` at {}", skill.name, skill.path.display());
             }
             Ok(0)
         }
@@ -1051,6 +1197,100 @@ fn memory_command(
     }
 }
 
+async fn integrations_command(
+    config: &Config,
+    probe: bool,
+    workspace: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    let integrations = Integrations::from_config(&config.integrations);
+    let mut reports = Vec::new();
+    for status in integrations.statuses() {
+        reports.push(json!({"name": status.name, "available": status.available, "command": status.command, "detail": status.detail}));
+    }
+    let mut failures = 0;
+    if probe {
+        if integrations.vaulta.status().available {
+            match integrations.vaulta.capabilities().await {
+                Ok(value) => reports.push(json!({"name":"vaulta.probe","ok":true,"detail":format!("{} commands", value.pointer("/commands").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0))})),
+                Err(error) => { failures += 1; reports.push(json!({"name":"vaulta.probe","ok":false,"detail":error.to_string()})); }
+            }
+        } else {
+            failures += 1;
+            reports.push(json!({"name":"vaulta.probe","ok":false,"detail":"vaulta unavailable"}));
+        }
+        if integrations.trics.status().available {
+            match integrations.trics.status_json(Some(workspace)).await {
+                Ok(value) => reports
+                    .push(json!({"name":"trics.probe","ok":true,"detail":trics_summary(&value)})),
+                Err(error) => {
+                    failures += 1;
+                    reports
+                        .push(json!({"name":"trics.probe","ok":false,"detail":error.to_string()}));
+                }
+            }
+        } else {
+            failures += 1;
+            reports.push(json!({"name":"trics.probe","ok":false,"detail":"trics unavailable"}));
+        }
+        if integrations.replay.enabled() {
+            match integrations.replay.health().await {
+                Ok(value) => reports.push(json!({"name":"replay.probe","ok":true,"detail":value})),
+                Err(error) => {
+                    failures += 1;
+                    reports
+                        .push(json!({"name":"replay.probe","ok":false,"detail":error.to_string()}));
+                }
+            }
+        }
+    }
+    if json_output {
+        print_json(&reports)?;
+    } else {
+        for report in &reports {
+            let name = report["name"].as_str().unwrap_or("integration");
+            if let Some(ok) = report["ok"].as_bool() {
+                println!(
+                    "{} {:<20} {}",
+                    if ok { "PASS" } else { "FAIL" },
+                    name,
+                    report["detail"].as_str().unwrap_or("")
+                );
+            } else {
+                println!(
+                    "{:<18} {:<10} {}",
+                    name,
+                    if report["available"].as_bool().unwrap_or(false) {
+                        "ready"
+                    } else {
+                        "unavailable"
+                    },
+                    report["detail"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    Ok(if failures == 0 { 0 } else { 1 })
+}
+
+fn trics_summary(value: &serde_json::Value) -> String {
+    format!(
+        "{} files, {} symbols, {} open findings",
+        value
+            .get("files")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        value
+            .get("symbols")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        value
+            .pointer("/findings/open")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    )
+}
+
 async fn replay_command(
     command: ReplayCommand,
     config_path: &Path,
@@ -1169,9 +1409,18 @@ fn config_command(
             let mut document: toml_edit::DocumentMut = original
                 .parse()
                 .map_err(|error: toml_edit::TomlError| TvError::Config(error.to_string()))?;
-            let parsed: toml_edit::DocumentMut = format!("value = {value}")
-                .parse()
-                .map_err(|error: toml_edit::TomlError| TvError::Config(error.to_string()))?;
+            let parsed: toml_edit::DocumentMut = match format!("value = {value}").parse() {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    // CLI convenience: paths and other free text often arrive
+                    // unquoted. Fall back to a TOML basic string rather than
+                    // rejecting a value that is plainly a string.
+                    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("value = \"{escaped}\"")
+                        .parse()
+                        .map_err(|error: toml_edit::TomlError| TvError::Config(error.to_string()))?
+                }
+            };
             let item = parsed
                 .get("value")
                 .cloned()

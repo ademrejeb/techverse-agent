@@ -14,6 +14,8 @@
     "onCommand:tv.doctor",
     "onCommand:tv.showModels",
     "onCommand:tv.openConfig",
+    "onCommand:tv.refreshDiagnostics",
+    "onCommand:tv.showImpact",
     "onCommand:tv.startServer"
   ],
   "main": "./extension.js",
@@ -25,6 +27,8 @@
       { "command": "tv.doctor", "title": "TV: Doctor" },
       { "command": "tv.showModels", "title": "TV: Show Models" },
       { "command": "tv.openConfig", "title": "TV: Show Configuration" },
+      { "command": "tv.refreshDiagnostics", "title": "TV: Refresh TRICS Diagnostics" },
+      { "command": "tv.showImpact", "title": "TV: Show Change Impact for Active File" },
       { "command": "tv.startServer", "title": "TV: Start Local API Server" }
     ],
     "configuration": {
@@ -44,6 +48,11 @@
           "type": "string",
           "default": "TV_SERVER_TOKEN",
           "description": "Environment variable holding the local API token."
+        },
+        "tv.tricsExecutable": {
+          "type": "string",
+          "default": "trics",
+          "description": "Path to the TRICS executable used for read-only diagnostics and impact analysis."
         }
       }
     }

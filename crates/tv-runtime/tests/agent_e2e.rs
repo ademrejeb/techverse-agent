@@ -120,3 +120,82 @@ async fn agent_runs_tool_loop_and_persists_report() {
         .join(format!("{}.jsonl", report.run_id))
         .exists());
 }
+
+async fn mock_stream_provider() -> String {
+    use axum::body::Body;
+    use axum::http::{header, StatusCode};
+    use axum::response::Response;
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" answer\"}}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/v1")
+}
+
+#[tokio::test]
+async fn agent_streams_deltas_and_persists_final_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = mock_stream_provider().await;
+    let mut config = Config::default();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url,
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 10,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        tools: true,
+        ..Default::default()
+    });
+    config.profiles.get_mut("engineer").unwrap().tools = vec![];
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths,
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: false }),
+    })
+    .await
+    .unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut options = RunOptions::new("stream a response");
+    options.stream_sink = Some(sender);
+    let report = runtime.run(options).await.unwrap();
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.answer, "Streamed answer");
+    let mut streamed = String::new();
+    while let Ok(event) = receiver.try_recv() {
+        if let tv_core::StreamEvent::Delta { content } = event {
+            streamed.push_str(&content);
+        }
+    }
+    assert_eq!(streamed, "Streamed answer");
+}

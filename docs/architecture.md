@@ -84,7 +84,9 @@ return their own defaults.
 ### `tv-runtime`
 
 - Agent loop: context -> model -> tool calls -> tool results -> model, bounded
-  by iterations, tool calls, tokens and cost.
+  by iterations, tool calls, tokens and cost. Providers with SSE stream content
+  through an optional sink while still returning a complete assistant message.
+- `tv eval` runs offline invariant checks; it is not a model-quality benchmark.
 - Context normalization prevents orphan tool results and incomplete assistant
   tool-call groups from reaching a provider.
 - Tools: filesystem, search, git, process execution, skills, ecosystem
@@ -116,9 +118,10 @@ Optional token auth is read from the configured environment variable.
 
 ### `tv-cli`
 
-Clap command surface, interactive approval, TUI, setup and diagnostics. The
-TUI is read-only: overview, runs, models and integration status. It does not
-execute actions.
+Clap command surface, interactive approval, streaming output, TUI, setup,
+offline eval and diagnostics. The TUI is read-only: overview, runs, models and
+integration status. It does not execute actions. The suite launcher proxies a
+small `/agent` console to the local API; it does not own agent logic.
 
 ## Run state machine
 
