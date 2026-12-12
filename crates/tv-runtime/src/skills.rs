@@ -145,8 +145,12 @@ impl SkillRegistry {
         };
         let skill = self.skills.remove(index);
         if skill.path.exists() {
-            if let Some(parent) = skill.path.parent() {
-                let _ = std::fs::remove_dir_all(parent);
+            if skill.path.file_name().and_then(|value| value.to_str()) == Some("SKILL.md") {
+                if let Some(parent) = skill.path.parent() {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
+            } else {
+                let _ = std::fs::remove_file(&skill.path);
             }
         }
         Ok(true)

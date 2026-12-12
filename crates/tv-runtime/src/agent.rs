@@ -509,7 +509,14 @@ impl AgentRuntime {
             status: status.clone(),
             answer: redact(&final_answer),
         });
-        self.memory.save_run(&report)?;
+        // The returned report is for the caller; the persisted copy redacts
+        // common credential patterns so local history does not become a secret
+        // store.
+        let mut stored_report = report.clone();
+        stored_report.answer = redact(&stored_report.answer);
+        stored_report.task = redact(&stored_report.task);
+        stored_report.error = stored_report.error.as_deref().map(redact);
+        self.memory.save_run(&stored_report)?;
         let session = SessionState {
             id: session_id,
             workspace: self.workspace.display().to_string(),
