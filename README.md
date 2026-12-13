@@ -414,7 +414,7 @@ tv serve --allow-writes  # explicit; token recommended
 ```
 
 Endpoints: `GET /health`, `GET /v1/status`, `GET /v1/models`, `GET /v1/agents`,
-`GET /v1/runs`, `POST /v1/run`, `POST /v1/run/stream` (SSE). `TV_SERVER_TOKEN` is required for every `/v1` route; `/health` stays public. Send
+`GET /v1/runs`, `POST /v1/run`, `POST /v1/run/stream` (SSE). `TV_SERVER_TOKEN` is required for every `/v1` route; `/health` stays public. If unset, `tv serve` generates a token file under the agent data directory and prints its path. Send
 `Authorization: Bearer <token>` or `x-tv-token`. See
 [docs/agent-protocol.md](docs/agent-protocol.md) and
 [extensions/vscode](extensions/vscode).

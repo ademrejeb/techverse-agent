@@ -50,7 +50,27 @@ pub async fn serve(
         .token_env
         .as_ref()
         .and_then(|name| std::env::var(name).ok())
-        .filter(|value| !value.trim().is_empty());
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            // Keep local `tv serve` usable without requiring a shell variable,
+            // while still refusing unauthenticated API access. The token is
+            // generated once and written with user-only permissions where the
+            // platform supports them.
+            let token_path = paths.data.join("server.token");
+            if let Ok(existing) = std::fs::read_to_string(&token_path) {
+                let existing = existing.trim().to_string();
+                if !existing.is_empty() {
+                    return Some(existing);
+                }
+            }
+            let generated = uuid::Uuid::new_v4().simple().to_string()
+                + &uuid::Uuid::new_v4().simple().to_string();
+            if std::fs::create_dir_all(&paths.data).is_ok() {
+                let _ = write_private(&token_path, &generated);
+            }
+            println!("generated local API token at {}", token_path.display());
+            Some(generated)
+        });
     let state = ServerState {
         config: config.clone(),
         paths: paths.clone(),
@@ -65,14 +85,6 @@ pub async fn serve(
         .map_err(|error| TvError::Config(format!("cannot bind server to {address}: {error}")))?;
     info!("TV agent server listening on http://{address}");
     println!("TechVerse agent API listening on http://{address}");
-    if config
-        .server
-        .token_env
-        .as_deref()
-        .is_some_and(|name| std::env::var(name).is_err())
-    {
-        println!("warning: server token env is not set; the API is local-only but unauthenticated");
-    }
     axum::serve(listener, app)
         .await
         .map_err(|error| TvError::Config(format!("server failed: {error}")))
@@ -125,6 +137,27 @@ async fn auth(
             Json(json!({"error":"invalid or missing server token"})),
         )
             .into_response()
+    }
+}
+
+fn write_private(path: &std::path::Path, value: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(value.as_bytes())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, value)
     }
 }
 

@@ -38,7 +38,7 @@ not a prompt instruction.
   The backend is recorded in the tool result. `strict` fails explicitly when
   bubblewrap is unavailable.
 - **Local API** binds loopback. `tv serve` denies writes unless `--allow-writes`
-  is passed. `TV_SERVER_TOKEN` is mandatory for `/v1`; only `/health` is public. Use bearer auth
+  is passed. `TV_SERVER_TOKEN` is mandatory for `/v1`; only `/health` is public. If unset, `tv serve` generates a user-only `server.token` file. Use bearer auth
   setup.
 - **Redaction.** Common API keys, tokens, passwords, private-key markers and
   authorization headers are redacted in recorded events/tool results. This is

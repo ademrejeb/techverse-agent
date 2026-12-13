@@ -2578,6 +2578,7 @@ dependencies = [
  "tv-memory",
  "tv-providers",
  "tv-runtime",
+ "uuid",
 ]
 
 [[package]]

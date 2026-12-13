@@ -239,7 +239,7 @@ need quotes: `tv config set default_profile '"reviewer"'`.
 | `TV_MASTER_KEY` / `TV_PASSPHRASE` | Decrypt/write the credential store. |
 | Provider-specific `*_API_KEY` | Provider credentials. |
 | `REPLAY_TOKEN` | Replay collector token. |
-| `TV_SERVER_TOKEN` | Required bearer token for the local `/v1` API; `/health` is public. |
+| `TV_SERVER_TOKEN` | Bearer token for the local `/v1` API; generated into `server.token` when unset. `/health` is public. |
 | `RUST_LOG` | Structured tracing filter. |
 
 ## Validation rules
