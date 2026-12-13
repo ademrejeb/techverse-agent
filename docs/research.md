@@ -83,12 +83,13 @@ from TRICS.
 
 ### Memory: SQLite FTS5, no vector database by default
 
-**Selected.** Local SQLite, FTS5 plus exact search, provenance and project scope.
-No embedding provider is required.
+**Selected.** Local SQLite, FTS5 plus exact search, provenance and project
+scope. An optional embedding provider adds local cosine vector search; it is
+not mandatory and falls back to lexical retrieval.
 
-**Rejected.** A mandatory vector store or cloud embedding service. Semantic
-retrieval can be added as an optional provider later; lexical search is not
-advertised as vector search.
+**Rejected.** A mandatory vector store or cloud embedding service. Vectors are
+stored locally and filtered by model/dimension; retrieval is a bounded cosine
+scan, not an ANN index, and the limitation is documented.
 
 ### Verification: evidence, not model claims
 

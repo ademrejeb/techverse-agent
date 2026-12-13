@@ -41,8 +41,8 @@ tokenizer.
 - TUI startup. The dashboard render is covered by a `TestBackend` test, not a
   timed terminal session.
 - Full repository indexing; that belongs to TRICS and is measured there.
-- Memory retrieval at 10k+ records. The schema has indexes/FTS5 but no benchmark
-  was run.
+- Memory retrieval at 10k+ records. The schema has indexes/FTS5; semantic
+  retrieval is a bounded local cosine scan, not an ANN benchmark.
 
 Do not use these numbers to claim agent task performance. Reproduce them on your
 machine before making decisions.

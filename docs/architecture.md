@@ -89,8 +89,8 @@ return their own defaults.
 - `tv eval` runs offline invariant checks; it is not a model-quality benchmark.
 - Context normalization prevents orphan tool results and incomplete assistant
   tool-call groups from reaching a provider.
-- Tools: filesystem, search, git, process execution, skills, ecosystem
-  adapters, MCP proxies.
+- Tools: filesystem, search, git, sandboxed process execution, skills,
+  ecosystem adapters, MCP proxies.
 - Approvals: ask/allow/deny; plan/review/research modes are read-only.
 - Verification: trusted configured commands, output capture, one repair round.
 - Event recording: redacted events to SQLite, local JSONL and optionally Replay.
@@ -102,7 +102,7 @@ return their own defaults.
 
 SQLite with WAL, foreign keys and FTS5:
 
-- `memories` + `memory_fts`
+- `memories` + `memory_fts` + optional `memory_embeddings`
 - `runs`
 - `run_events`
 - `sessions`
@@ -172,12 +172,15 @@ verified; the router exposes this limitation instead of hiding it.
 - Command allow/deny lists and risk classification.
 - Approval callback for writes and commands.
 - MCP tools are approval-gated.
+- `run_command` uses the sandbox backend (Windows Job Object / Unix rlimits /
+  Linux bwrap) and reports it in the tool result.
 - Read-only ecosystem adapters.
 - Server binds loopback by default; writes require an explicit flag.
 - Event redaction before persistence/Replay.
 
-Not included: OS-level sandboxing, network egress enforcement, Windows ACL
-hardening, containerized tool execution.
+Not included: container/AppContainer-grade isolation, network egress
+enforcement on the process backend, Windows ACL hardening and VM boundaries.
+Linux bwrap is the only backend that claims filesystem/network isolation.
 
 ## Persistence and replay
 

@@ -254,6 +254,49 @@ impl Provider for OllamaProvider {
             .collect())
     }
 
+    async fn embed(&self, model: &str, inputs: &[String]) -> TvResult<Vec<Vec<f32>>> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let response = self
+            .request(&self.endpoint("api/embed"))
+            .json(&json!({"model": model, "input": inputs}))
+            .send()
+            .await
+            .map_err(|error| TvError::Provider(format!("{}: {error}", self.id)))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| TvError::Provider(error.to_string()))?;
+        if !status.is_success() {
+            return Err(TvError::Provider(format!(
+                "{} embeddings returned HTTP {}: {}",
+                self.id,
+                status.as_u16(),
+                tv_core::util::truncate_chars(&text, 500)
+            )));
+        }
+        let value: Value = serde_json::from_str(&text)?;
+        let data = value
+            .get("embeddings")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                TvError::Provider("Ollama embedding response has no embeddings".into())
+            })?;
+        let mut vectors = Vec::with_capacity(data.len());
+        for item in data {
+            let vector = item
+                .as_array()
+                .ok_or_else(|| TvError::Provider("Ollama embedding item is not an array".into()))?
+                .iter()
+                .map(|value| value.as_f64().unwrap_or(0.0) as f32)
+                .collect::<Vec<f32>>();
+            vectors.push(vector);
+        }
+        Ok(vectors)
+    }
+
     async fn test(&self) -> TvResult<String> {
         let models = self.list_models().await?;
         Ok(format!(

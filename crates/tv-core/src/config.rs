@@ -287,6 +287,10 @@ pub struct SecurityConfig {
     pub denied_commands: Vec<String>,
     pub require_approval_for_writes: bool,
     pub require_approval_for_shell: bool,
+    pub sandbox: crate::models::SandboxMode,
+    pub sandbox_memory_mb: u64,
+    pub sandbox_cpu_seconds: u64,
+    pub sandbox_max_processes: u32,
 }
 
 impl Default for SecurityConfig {
@@ -303,6 +307,10 @@ impl Default for SecurityConfig {
             ],
             require_approval_for_writes: true,
             require_approval_for_shell: true,
+            sandbox: crate::models::SandboxMode::Auto,
+            sandbox_memory_mb: 2048,
+            sandbox_cpu_seconds: 300,
+            sandbox_max_processes: 64,
         }
     }
 }
@@ -313,6 +321,12 @@ pub struct MemoryConfig {
     pub enabled: bool,
     pub max_records: usize,
     pub retrieve_limit: usize,
+    /// Optional embedding provider name from `[providers]`.
+    pub embedding_provider: Option<String>,
+    /// Optional model id used by that provider's embeddings endpoint.
+    pub embedding_model: Option<String>,
+    /// Minimum cosine similarity for semantic memory hits.
+    pub embedding_min_score: f32,
 }
 
 impl Default for MemoryConfig {
@@ -321,6 +335,9 @@ impl Default for MemoryConfig {
             enabled: true,
             max_records: 10_000,
             retrieve_limit: 5,
+            embedding_provider: None,
+            embedding_model: None,
+            embedding_min_score: 0.25,
         }
     }
 }
@@ -527,6 +544,45 @@ impl Config {
                 )));
             }
         }
+        match (
+            &self.memory.embedding_provider,
+            &self.memory.embedding_model,
+        ) {
+            (Some(provider), Some(_)) => {
+                if !self.providers.contains_key(provider) {
+                    return Err(TvError::Config(format!(
+                        "memory embedding provider `{provider}` is not configured"
+                    )));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(TvError::Config(
+                    "memory.embedding_provider and memory.embedding_model must be set together"
+                        .into(),
+                ))
+            }
+        }
+        if !(0.0..=1.0).contains(&self.memory.embedding_min_score) {
+            return Err(TvError::Config(
+                "memory.embedding_min_score must be between 0 and 1".into(),
+            ));
+        }
+        if self.security.sandbox_memory_mb == 0 {
+            return Err(TvError::Config(
+                "security.sandbox_memory_mb must be positive".into(),
+            ));
+        }
+        if self.security.sandbox_cpu_seconds == 0 {
+            return Err(TvError::Config(
+                "security.sandbox_cpu_seconds must be positive".into(),
+            ));
+        }
+        if self.security.sandbox_max_processes == 0 {
+            return Err(TvError::Config(
+                "security.sandbox_max_processes must be positive".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -601,6 +657,23 @@ mod tests {
         config.context.max_context = 12_000;
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap().context.max_context, 12_000);
+    }
+
+    #[test]
+    fn embedding_and_sandbox_settings_validate() {
+        let mut config = Config::default();
+        config.memory.embedding_provider = Some("ollama".into());
+        assert!(
+            config.validate().is_err(),
+            "provider/model must be set together"
+        );
+        config.memory.embedding_model = Some("nomic-embed-text".into());
+        assert!(config.validate().is_ok());
+        config.memory.embedding_provider = Some("missing".into());
+        assert!(config.validate().is_err(), "unknown provider must fail");
+        let mut config = Config::default();
+        config.security.sandbox_memory_mb = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 | Protocol | Used by | Chat | Tools | Model listing | Streaming |
 |---|---|---|---|---|---|
-| OpenAI-compatible | OpenAI and most presets | yes | yes | `GET /models` | SSE supported; CLI `--stream` |
+| OpenAI-compatible | OpenAI and most presets | yes | yes | `GET /models`; `POST /embeddings` | SSE supported; CLI `--stream` |
 | Anthropic Messages | Anthropic | yes | yes | `GET /v1/models` | no |
 | Ollama native | Ollama | yes | yes (model-dependent) | `GET /api/tags` | no |
 
@@ -123,5 +123,7 @@ roadmap items, not implemented features.
 
 - Streaming is OpenAI-compatible SSE; Anthropic/Ollama transports do not stream yet.
 - Provider tokenizers are not used; token counts are conservative estimates.
+- Embeddings use each provider's endpoint: OpenAI-compatible `POST /embeddings`,
+  Ollama `POST /api/embed`. Anthropic is not an embedding provider.
 - Pricing is metadata, not a live billing source.
 - OAuth-based providers (Vertex, Bedrock, some gateways) need external setup.

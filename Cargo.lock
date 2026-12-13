@@ -2418,6 +2418,7 @@ dependencies = [
  "globset",
  "hex",
  "ignore",
+ "libc",
  "regex",
  "reqwest",
  "serde",
@@ -2431,6 +2432,8 @@ dependencies = [
  "tv-memory",
  "tv-providers",
  "uuid",
+ "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

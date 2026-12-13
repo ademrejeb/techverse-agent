@@ -12,6 +12,8 @@ benchmark. It needs no API key and no network. It verifies:
 - common credential patterns are redacted;
 - the built-in tool registry is populated;
 - the skill registry loads.
+- configured sandbox limits are valid (actual command containment is covered by
+  sandbox tests).
 
 It returns nonzero if an invariant fails and supports `--json`.
 

@@ -199,3 +199,108 @@ async fn agent_streams_deltas_and_persists_final_answer() {
     }
     assert_eq!(streamed, "Streamed answer");
 }
+
+async fn mock_embedding_chat(found_memory: Arc<std::sync::atomic::AtomicBool>) -> String {
+    let app = Router::new()
+        .route(
+            "/v1/embeddings",
+            post(|| async {
+                Json(json!({"data": [{"embedding": [1.0, 0.0, 0.0]}], "model": "embed-small"}))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let found_memory = found_memory.clone();
+                async move {
+                    let found = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|message| message["content"].as_str().unwrap_or("").contains("Use WAL"));
+                    found_memory.store(found, Ordering::SeqCst);
+                    Json(json!({
+                        "model": "mock-model",
+                        "choices": [{"message": {"role": "assistant", "content": "memory retrieved"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/v1")
+}
+
+#[tokio::test]
+async fn runtime_retrieves_semantic_memory() {
+    use tv_memory::MemoryStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let found = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let base_url = mock_embedding_chat(found.clone()).await;
+    let mut config = Config::default();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url,
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 10,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        tools: true,
+        ..Default::default()
+    });
+    config.profiles.get_mut("engineer").unwrap().tools = vec![];
+    config.memory.embedding_provider = Some("mock".into());
+    config.memory.embedding_model = Some("embed-small".into());
+    config.memory.embedding_min_score = 0.5;
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let store = MemoryStore::open(&paths.database).unwrap();
+    let project = temp
+        .path()
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap();
+    store
+        .add_memory_with_embedding(
+            Some(project),
+            "decision",
+            "Use WAL for durable local state",
+            "test",
+            0.9,
+            &[],
+            Some(("embed-small", &[1.0, 0.0, 0.0])),
+        )
+        .unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths,
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: false }),
+    })
+    .await
+    .unwrap();
+    let report = runtime
+        .run(RunOptions::new("durability of local state"))
+        .await
+        .unwrap();
+    assert_eq!(report.status, "completed", "{:?}", report.error);
+    assert!(
+        found.load(Ordering::SeqCst),
+        "memory was not injected into the model context"
+    );
+}

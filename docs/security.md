@@ -21,6 +21,15 @@ not a prompt instruction.
 - **MCP tools** are approval-gated and prefixed with their server.
 - **Ecosystem adapters** are read-only for Vaulta/TRICS. Docker is never
   mutated. The optional TechVerse engine is invoked as an external binary.
+- **OS process containment.** Commands run in a best-effort sandbox by default:
+  - Windows: a Job Object with kill-on-close, memory limit and process-count
+    limit.
+  - Linux: bubblewrap (`bwrap`) for `strict`/available `auto`, with a read-only
+    root, writable workspace, PID/network isolation; otherwise `RLIMIT_AS`,
+    `RLIMIT_CPU` and no-new-privileges.
+  - Other Unix: `RLIMIT_AS`/`RLIMIT_CPU`.
+  The backend is recorded in the tool result. `strict` fails explicitly when
+  bubblewrap is unavailable.
 - **Local API** binds loopback. `tv serve` denies writes unless `--allow-writes`
   is passed. Set `TV_SERVER_TOKEN` and use bearer auth for any non-trivial local
   setup.
@@ -56,10 +65,12 @@ a process because the model must request a tool and the runtime validates it.
 
 ## What is not protected
 
-- No OS sandbox, container or VM boundary. A permitted command runs with the
-  user's privileges.
-- Network egress is not blocked at the OS level. `allow_network` is a policy
-  flag, not a firewall.
+- The process sandbox is not a container or VM boundary. The Windows Job Object
+  and Unix rlimits do not isolate the filesystem or block network egress; only
+  the Linux bwrap backend claims filesystem/network isolation. A permitted
+  command still runs with the user's privileges inside those limits.
+- Network egress is not blocked by the process backend. `allow_network` is a
+  policy flag; bwrap uses `--share-net` only when it is true.
 - Secret detection is heuristic. Do not paste production credentials into a
   task, a skill or a repository.
 - A malicious MCP server can return harmful data; approval and output limits

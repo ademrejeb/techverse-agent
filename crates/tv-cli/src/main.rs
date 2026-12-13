@@ -110,7 +110,9 @@ async fn execute(cli: Cli) -> TvResult<i32> {
         Some(Command::Chat(args)) => chat_command(args, &config_path, &paths, &cwd).await,
         Some(Command::Skill { command }) => skill_command(command, &paths, json),
         Some(Command::Mcp { command }) => mcp_command(command, &config_path, &paths, json).await,
-        Some(Command::Memory { command }) => memory_command(command, &paths, &cwd, json),
+        Some(Command::Memory { command }) => {
+            memory_command(command, &config_path, &paths, &cwd, json).await
+        }
         Some(Command::Integrations { probe }) => {
             let config = load_merged(&config_path, &cwd)?;
             integrations_command(&config, probe, &cwd, json).await
@@ -314,6 +316,11 @@ fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
         "master_key_configured": Config::credentials_passphrase().is_some(),
         "providers_enabled": provider_count,
         "models": model_count,
+        "sandbox": config.security.sandbox,
+        "sandbox_memory_mb": config.security.sandbox_memory_mb,
+        "sandbox_cpu_seconds": config.security.sandbox_cpu_seconds,
+        "embedding_provider": config.memory.embedding_provider,
+        "embedding_model": config.memory.embedding_model,
         "integrations": statuses,
     });
     if json_output {
@@ -339,6 +346,15 @@ fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
             credentials, checks["master_key_configured"]
         );
         println!("providers: {provider_count} | models: {model_count}");
+        println!(
+            "sandbox: {:?} (memory {} MB, CPU {}s, processes {}) | embeddings: {:?}/{:?}",
+            config.security.sandbox,
+            config.security.sandbox_memory_mb,
+            config.security.sandbox_cpu_seconds,
+            config.security.sandbox_max_processes,
+            config.memory.embedding_provider,
+            config.memory.embedding_model
+        );
         for status in &statuses {
             println!(
                 "integration {}: {} — {}",
@@ -1109,12 +1125,25 @@ async fn mcp_command(
     }
 }
 
-fn memory_command(
+fn embedding_provider(
+    config: &Config,
+    paths: &Paths,
+) -> Option<(Arc<dyn tv_core::Provider>, String)> {
+    let provider_name = config.memory.embedding_provider.as_deref()?;
+    let model = config.memory.embedding_model.clone()?;
+    let registry = Registry::from_config(config, paths).ok()?;
+    let provider = registry.provider(provider_name).ok()?;
+    Some((provider, model))
+}
+
+async fn memory_command(
     command: MemoryCommand,
+    config_path: &Path,
     paths: &Paths,
     workspace: &Path,
     json_output: bool,
 ) -> TvResult<i32> {
+    let config = load_merged(config_path, workspace)?;
     let memory = MemoryStore::open(&paths.database)?;
     let project = workspace
         .file_name()
@@ -1125,9 +1154,30 @@ fn memory_command(
             query,
             project: project_arg,
             limit,
+            semantic,
         } => {
-            let records =
-                memory.search_memories(project_arg.as_deref().or(Some(project)), &query, limit)?;
+            let project = project_arg.as_deref().or(Some(project));
+            let records = if semantic {
+                let (provider, model) = embedding_provider(&config, paths).ok_or_else(|| {
+                    TvError::Config(
+                        "semantic search requires memory.embedding_provider and memory.embedding_model"
+                            .into(),
+                    )
+                })?;
+                let vectors = provider.embed(&model, std::slice::from_ref(&query)).await?;
+                let vector = vectors.first().ok_or_else(|| {
+                    TvError::Provider("embedding provider returned no vector".into())
+                })?;
+                memory.semantic_search(
+                    project,
+                    vector,
+                    &model,
+                    limit,
+                    config.memory.embedding_min_score,
+                )?
+            } else {
+                memory.search_memories(project, &query, limit)?
+            };
             if json_output {
                 print_json(&records)?;
             } else {
@@ -1145,6 +1195,7 @@ fn memory_command(
             kind,
             project: project_arg,
             tags,
+            no_embed,
         } => {
             let tags: Vec<String> = tags
                 .map(|value| {
@@ -1155,13 +1206,32 @@ fn memory_command(
                         .collect()
                 })
                 .unwrap_or_default();
-            let record = memory.add_memory(
-                project_arg.as_deref().or(Some(project)),
+            let project = project_arg.as_deref().or(Some(project));
+            let mut embedding: Option<(String, Vec<f32>)> = None;
+            if !no_embed {
+                if let Some((provider, model)) = embedding_provider(&config, paths) {
+                    match provider.embed(&model, std::slice::from_ref(&content)).await {
+                        Ok(vectors) => {
+                            if let Some(vector) = vectors.into_iter().next() {
+                                embedding = Some((model, vector));
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "warning: embedding failed, storing lexical memory only: {error}"
+                        ),
+                    }
+                }
+            }
+            let record = memory.add_memory_with_embedding(
+                project,
                 &kind,
                 &content,
                 "user",
                 0.9,
                 &tags,
+                embedding
+                    .as_ref()
+                    .map(|(model, vector)| (model.as_str(), vector.as_slice())),
             )?;
             if json_output {
                 print_json(&record)?;
@@ -1171,7 +1241,7 @@ fn memory_command(
             Ok(0)
         }
         MemoryCommand::List { limit } => {
-            let records = memory.search_memories(None, "", limit)?;
+            let records = memory.list_memories(limit)?;
             if json_output {
                 print_json(&records)?;
             } else {
@@ -1183,6 +1253,41 @@ fn memory_command(
                         tv_core::util::truncate_chars(&record.content, 160)
                     );
                 }
+            }
+            Ok(0)
+        }
+        MemoryCommand::Embed { limit } => {
+            let (provider, model) = embedding_provider(&config, paths).ok_or_else(|| {
+                TvError::Config(
+                    "memory embedding requires memory.embedding_provider and memory.embedding_model"
+                        .into(),
+                )
+            })?;
+            let records = memory.list_memories(limit)?;
+            let mut embedded = 0usize;
+            for record in &records {
+                match provider
+                    .embed(&model, std::slice::from_ref(&record.content))
+                    .await
+                {
+                    Ok(vectors) => {
+                        if let Some(vector) = vectors.first() {
+                            memory.upsert_embedding(&record.id, &model, vector)?;
+                            embedded += 1;
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("warning: could not embed {}: {error}", record.id);
+                        if embedded == 0 {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            if json_output {
+                print_json(&json!({"embedded": embedded, "model": model}))?;
+            } else {
+                println!("embedded {embedded} memory record(s) with {model}");
             }
             Ok(0)
         }

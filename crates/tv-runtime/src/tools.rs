@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use ignore::WalkBuilder;
@@ -14,6 +13,7 @@ use tv_core::{TvError, TvResult};
 use tv_integrations::Integrations;
 use tv_memory::MemoryStore;
 
+use crate::sandbox::{self, SandboxPolicy};
 use crate::skills::SkillRegistry;
 
 pub struct ToolContext {
@@ -22,6 +22,7 @@ pub struct ToolContext {
     pub integrations: Integrations,
     pub memory: MemoryStore,
     pub skills: Arc<SkillRegistry>,
+    pub sandbox: SandboxPolicy,
 }
 
 #[async_trait]
@@ -351,29 +352,20 @@ impl Tool for RunCommand {
             .and_then(Value::as_u64)
             .unwrap_or(120)
             .clamp(1, 600);
-        let output = tokio::time::timeout(
-            Duration::from_secs(timeout),
-            tokio::process::Command::new(&program)
-                .args(&values)
-                .current_dir(&cwd)
-                .stdin(std::process::Stdio::null())
-                .output(),
-        )
-        .await
-        .map_err(|_| TvError::Tool(format!("command timed out after {timeout}s")))?
-        .map_err(|error| TvError::Tool(format!("could not start `{program}`: {error}")))?;
+        let output = sandbox::run(&program, &values, &cwd, timeout, &context.sandbox).await?;
         let value = json!({
             "program": program,
             "args": values,
             "cwd": cwd,
             "risk": risk,
-            "success": output.status.success(),
-            "exit_code": output.status.code(),
-            "stdout": tv_core::util::truncate_chars(&String::from_utf8_lossy(&output.stdout), 100_000),
-            "stderr": tv_core::util::truncate_chars(&String::from_utf8_lossy(&output.stderr), 100_000),
+            "success": output.success,
+            "exit_code": output.code,
+            "sandbox": output.backend,
+            "stdout": tv_core::util::truncate_chars(&output.stdout, 100_000),
+            "stderr": tv_core::util::truncate_chars(&output.stderr, 100_000),
         });
         Ok(ToolResult {
-            ok: output.status.success(),
+            ok: output.success,
             content: serde_json::to_string_pretty(&value)?,
             metadata: value,
         })
@@ -615,7 +607,28 @@ mod tests {
             integrations: Integrations::from_config(&Config::default().integrations),
             memory: MemoryStore::in_memory().unwrap(),
             skills: Arc::new(SkillRegistry::default()),
+            sandbox: SandboxPolicy::from(&Config::default().security),
         }
+    }
+
+    #[tokio::test]
+    async fn run_command_uses_the_sandbox_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut context = context(&temp);
+        #[cfg(windows)]
+        let (program, args) = ("cmd", json!(["/C", "echo sandboxed"]));
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", json!(["-c", "echo sandboxed"]));
+        context.policy.allowed_commands.push(program.into());
+        let registry = ToolRegistry::builtin();
+        let tool = registry.get("run_command").unwrap();
+        let result = tool
+            .execute(json!({"program": program, "args": args}), &context)
+            .await
+            .unwrap();
+        assert!(result.ok, "{}", result.content);
+        assert!(result.content.contains("sandbox"));
+        assert!(result.content.contains("sandboxed"));
     }
 
     #[tokio::test]

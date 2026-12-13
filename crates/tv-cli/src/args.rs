@@ -288,6 +288,9 @@ pub enum MemoryCommand {
         project: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Use configured embedding provider/model (cosine similarity).
+        #[arg(long)]
+        semantic: bool,
     },
     Add {
         content: String,
@@ -297,6 +300,14 @@ pub enum MemoryCommand {
         project: Option<String>,
         #[arg(long)]
         tags: Option<String>,
+        /// Store without generating an embedding.
+        #[arg(long)]
+        no_embed: bool,
+    },
+    /// Backfill embeddings for stored memories using the configured provider.
+    Embed {
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
     },
     List {
         #[arg(long, default_value_t = 20)]

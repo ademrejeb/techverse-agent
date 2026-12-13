@@ -32,6 +32,10 @@ success response.
 - Skills: `SKILL.md` frontmatter, local install/remove/validate, lazy bodies.
 - MCP: stdio + HTTP JSON-RPC initialize/list/call, prefixed tools, approval.
 - SQLite memory/FTS5, runs, events, sessions.
+- Optional provider embeddings, local cosine vector search, semantic memory
+  injection and `tv memory add/embed/search --semantic` (lexical fallback).
+- Best-effort OS sandbox: Windows Job Object, Unix rlimits/no-new-privileges,
+  Linux bubblewrap (`strict`/`auto`). `run_command` reports its backend.
 - Replay ingest with batching and local JSONL fallback.
 - CLI: init, doctor, status, providers, models, agents, run, plan, chat, skills,
   MCP, memory, replay, config, serve, completions, TUI.
@@ -44,7 +48,7 @@ success response.
 ```text
 cargo fmt --all --check          # clean
 cargo clippy --workspace --all-targets --all-features  # clean
-cargo test --workspace           # 42 tests passed
+cargo test --workspace           # 50 tests passed
 cargo build --release -p tv-cli  # success
 cargo run -p tv-core --example context_bench
 ```
@@ -57,13 +61,14 @@ token usage and verifies that the run/report/recording were persisted.
 
 ### Not implemented / honest gaps
 
-- Embedding/vector semantic memory; no claim of semantic search.
 - Prompt caching, KV cache, speculative decoding, hardware profiling.
+- ANN/vector index and cross-provider embedding migration (linear scan is bounded).
 - Model-quality/trajectory eval; `tv eval` only checks offline harness invariants.
 - Full live smoke of Vaulta search and TRICS impact/guard (the probe script
   checks capabilities/status; the workspace binaries are available).
 - MCP OAuth, resources/prompts/sampling, resumable HTTP sessions.
-- OS-level sandbox; policy is process-level.
+- Container/AppContainer-grade isolation and network egress enforcement; the
+  process sandbox is best-effort, and `strict` bwrap is Linux-only.
 - Remote skill registry discovery beyond direct git URLs.
 - VS Code extension is not marketplace-packaged; diagnostics require local TRICS.
 - Live adapter probe against the workspace Vaulta/TRICS binaries passed;
@@ -90,7 +95,7 @@ token usage and verifies that the run/report/recording were persisted.
 3. Extend `tv eval` into a trajectory/eval harness with optional live model runs.
 4. Add live Vaulta search/TRICS impact tests (probe already covers status).
 5. Add TRICS editor diagnostics to the VS Code extension.
-6. Add optional OS sandbox backends.
+6. Add container/AppContainer-grade sandbox and network egress controls.
 7. Add retention/pruning for events and recordings.
 
 ## Commands

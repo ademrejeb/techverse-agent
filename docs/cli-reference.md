@@ -118,12 +118,18 @@ also connects enabled servers at startup and exposes their tools as
 tv memory search "focused tests"
 tv memory search "wal" --project demo --limit 5
 tv memory add "Use WAL for local state" --kind decision --project demo --tags storage,sqlite
+tv memory add "..." --no-embed          # skip vector generation
+tv memory search "durability" --semantic
+tv memory embed --limit 500             # backfill embeddings
 tv memory list
 tv memory delete <id>
 ```
 
-Memory is local SQLite with FTS5. It is retrieved into context only while it fits
-the token budget.
+Memory is local SQLite with FTS5. If `[memory]` configures an embedding
+provider/model, `tv memory add` stores a vector, `--semantic` uses cosine
+similarity, and runtime retrieval combines semantic + lexical hits. It is
+retrieved into context only while it fits the token budget. Without embeddings,
+all retrieval is lexical and that limitation is explicit.
 
 ## Replay
 
@@ -150,6 +156,7 @@ Replay health. It returns nonzero if an enabled integration fails.
 
 `tv eval` is not a model-quality benchmark. It checks config, storage, context
 task preservation, path policy, redaction, tool registry and skill loading.
+Sandboxing is configured under `[security]` (`sandbox = "auto"` by default).
 
 ## Configuration
 

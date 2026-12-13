@@ -41,6 +41,8 @@ runtime as the product:
 | Model discovery, registry, routing, escalation | Implemented | router tests + live provider discovery command |
 | Agent state loop, context budgets, tool loop | Implemented | end-to-end test with a mock model |
 | Streaming CLI + SSE API (SSE providers) | Implemented | provider/runtime/CLI/server streaming tests |
+| Optional semantic memory | Implemented | provider embeddings + cosine memory + runtime injection tests |
+| OS process sandbox | Implemented | Windows Job Object / Unix rlimits / Linux bwrap; sandbox tests |
 | Offline harness eval | Implemented | `tv eval`, CLI smoke test |
 | Workspace tools (read/list/search/write/run/git) | Implemented | tool tests |
 | Approval policy and path safety | Implemented | policy/tool tests |
@@ -54,7 +56,7 @@ runtime as the product:
 | Local HTTP API for editors | Implemented | server health test |
 | Read-only Ratatui dashboard | Implemented | `cargo check`; terminal UI not automated |
 | VS Code thin client + TRICS diagnostics/impact | Implemented (plain JS) | static extension; diagnostics map TRICS editor protocol |
-| Embeddings, model-quality eval/benchmarks, prompt caching | Not implemented | roadmap; offline invariant eval exists |
+| Model-quality eval/benchmarks, prompt caching, OAuth MCP | Not implemented | roadmap; offline invariant eval exists |
 
 Nothing in the repository is a mock success response. Unavailable integrations
 fail explicitly and are reported as unavailable.
@@ -279,7 +281,45 @@ Built-in tools: `read_file`, `list_dir`, `search_text`, `write_file`,
 - Plan/review/research modes are read-only.
 - Tool results and recorded events are redacted for common credential patterns.
 
-This is a policy layer, not an OS sandbox. See [docs/security.md](docs/security.md).
+Commands run in a best-effort OS sandbox by default: a Windows Job Object with
+memory/process limits, Unix rlimits with memory/CPU limits, or Linux bubblewrap
+when available. It is not a container; network/filesystem isolation is only
+claimed for the bwrap backend. See [docs/security.md](docs/security.md).
+
+## Semantic memory and sandboxing
+
+Embeddings are optional and provider-agnostic. Configure an embedding model and
+the harness stores vectors beside SQLite memories; retrieval uses cosine
+similarity plus lexical FTS, and falls back to lexical search on any embedding
+failure.
+
+```toml
+[memory]
+embedding_provider = "ollama"
+embedding_model = "nomic-embed-text"
+embedding_min_score = 0.25
+```
+
+```bash
+tv memory add "Use WAL for durable local state" --project demo
+tv memory search "durability" --project demo --semantic
+tv memory embed --limit 500
+```
+
+Commands are sandboxed by default:
+
+```toml
+[security]
+sandbox = "auto"            # off | process | auto | strict
+sandbox_memory_mb = 2048
+sandbox_cpu_seconds = 300
+sandbox_max_processes = 64
+```
+
+`auto` uses bubblewrap on Linux when installed, otherwise the process sandbox.
+`strict` requires bubblewrap and is Linux-only. Windows uses a Job Object;
+Unix uses `RLIMIT_AS`/`RLIMIT_CPU` and no-new-privileges. The process backend
+does not enforce filesystem or network isolation.
 
 ## Skills
 
@@ -368,7 +408,7 @@ tv serve --allow-writes  # explicit; token recommended
 ```
 
 Endpoints: `GET /health`, `GET /v1/status`, `GET /v1/models`, `GET /v1/agents`,
-`GET /v1/runs`, `POST /v1/run`. Set `TV_SERVER_TOKEN` and send
+`GET /v1/runs`, `POST /v1/run`, `POST /v1/run/stream` (SSE). Set `TV_SERVER_TOKEN` and send
 `Authorization: Bearer <token>` or `x-tv-token`. See
 [docs/agent-protocol.md](docs/agent-protocol.md) and
 [extensions/vscode](extensions/vscode).
@@ -411,7 +451,11 @@ More docs:
 
 - Streaming is implemented for providers with SSE; Anthropic/Ollama fall back
   transparently to non-streaming. `POST /v1/run/stream` exposes SSE events.
-- No embedding/vector semantic search; memory uses SQLite FTS5 plus exact search.
+- Semantic memory is optional and currently uses a bounded local cosine scan,
+  not an ANN/vector index. Without an embedding provider it is lexical FTS5.
+- The process sandbox limits memory/CPU/process count but is not a container:
+  filesystem and network isolation require Linux bwrap (`strict`) and Docker/
+  OS-level isolation is still a future hardening item.
 - No prompt/KV cache orchestration, speculative decoding or hardware profiler.
 - `tv eval` checks harness invariants offline; it is not a model-quality or
   trajectory benchmark. No LLM quality benchmark is claimed.
@@ -419,7 +463,8 @@ More docs:
   are not implemented.
 - The VS Code extension is a thin client; diagnostics and impact are delegated
   to the read-only TRICS editor/Atlas protocol, not reimplemented.
-- Policy enforcement is process-level; a real OS sandbox is not included.
+- Windows Job Object/Unix rlimit containment is not equivalent to AppContainer
+  or a VM boundary.
 - Provider presets are compatibility hints. Capabilities and pricing must be
   verified for the model you route to.
 
@@ -428,11 +473,10 @@ More docs:
 1. Resumable tool calls and approval callbacks in the streaming API.
 2. Provider-native structured outputs and prompt-cache prefixes.
 3. Local hardware profiler and model-fit recommendations.
-4. Skill registry install/update with provenance and signature checks.
+4. Remote skill registry discovery, signature policy and marketplace packaging.
 5. Evaluation harness with recorded trajectories and regression gates.
-6. Optional OS sandbox (Windows Job Objects, Linux namespaces).
-7. Richer editor diagnostics backed by TRICS's editor protocol.
-8. Docker Lens summary in the TUI through TRICS's read-only contract.
+6. Container/AppContainer-grade sandbox and network egress enforcement.
+7. Docker Lens summary in the TUI through TRICS's read-only contract.
 
 ## License
 

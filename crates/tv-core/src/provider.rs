@@ -44,5 +44,13 @@ pub trait Provider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Optional embedding interface. Providers that do not implement it return
+    /// `Unsupported`; memory retrieval then falls back to FTS.
+    async fn embed(&self, _model: &str, _inputs: &[String]) -> TvResult<Vec<Vec<f32>>> {
+        Err(crate::error::TvError::Unsupported(
+            "embeddings are not implemented for this provider".into(),
+        ))
+    }
+
     async fn test(&self) -> TvResult<String>;
 }

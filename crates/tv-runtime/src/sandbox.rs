@@ -1,0 +1,431 @@
+//! Best-effort OS process containment for agent commands.
+//!
+//! - Windows: one Job Object per command with kill-on-close, process-count and
+//!   process-memory limits.
+//! - Linux: bubblewrap (`bwrap`) for strict/auto mode when present, with a
+//!   read-only root, writable workspace, PID/network isolation. Otherwise a
+//!   process sandbox with CPU/address-space limits and no-new-privileges.
+//! - macOS/other Unix: process sandbox with CPU/address-space limits.
+//!
+//! This is not a container. The process sandbox does not enforce filesystem or
+//! network isolation; those claims are reserved for the bwrap backend.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::process::Command;
+
+use tv_core::config::SecurityConfig;
+use tv_core::models::SandboxMode;
+use tv_core::{TvError, TvResult};
+
+#[derive(Debug, Clone)]
+pub struct SandboxPolicy {
+    pub mode: SandboxMode,
+    pub memory_mb: u64,
+    pub cpu_seconds: u64,
+    pub max_processes: u32,
+    pub allow_network: bool,
+}
+
+impl From<&SecurityConfig> for SandboxPolicy {
+    fn from(config: &SecurityConfig) -> Self {
+        Self {
+            mode: config.sandbox,
+            memory_mb: config.sandbox_memory_mb,
+            cpu_seconds: config.sandbox_cpu_seconds,
+            max_processes: config.sandbox_max_processes,
+            allow_network: config.allow_network,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub backend: String,
+}
+
+pub async fn run(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_seconds: u64,
+    policy: &SandboxPolicy,
+) -> TvResult<SandboxOutput> {
+    let backend = choose_backend(&policy.mode)?;
+    match backend {
+        Backend::Off => run_command(program, args, cwd, timeout_seconds, None, false).await,
+        Backend::Bwrap => run_bwrap(program, args, cwd, timeout_seconds, policy).await,
+        Backend::Process => {
+            run_command(program, args, cwd, timeout_seconds, Some(policy), true).await
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Bwrap is platform-specific.
+enum Backend {
+    Off,
+    Process,
+    Bwrap,
+}
+
+fn choose_backend(mode: &SandboxMode) -> TvResult<Backend> {
+    match mode {
+        SandboxMode::Off => Ok(Backend::Off),
+        SandboxMode::Process => Ok(Backend::Process),
+        SandboxMode::Auto => {
+            #[cfg(target_os = "linux")]
+            {
+                if which::which("bwrap").is_ok() {
+                    return Ok(Backend::Bwrap);
+                }
+            }
+            Ok(Backend::Process)
+        }
+        SandboxMode::Strict => {
+            #[cfg(target_os = "linux")]
+            {
+                if which::which("bwrap").is_ok() {
+                    Ok(Backend::Bwrap)
+                } else {
+                    Err(TvError::Policy(
+                        "strict sandbox requires bubblewrap (bwrap) on Linux".into(),
+                    ))
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(TvError::Policy(
+                    "strict sandbox is currently implemented only on Linux via bubblewrap; use `sandbox = \"process\"`".into(),
+                ))
+            }
+        }
+    }
+}
+
+fn base_command(program: &str, args: &[String], cwd: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+fn allowed_env(command: &mut Command) {
+    const ALLOWED: &[&str] = &[
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "HOME",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "NODE_PATH",
+    ];
+    command.env_clear();
+    for name in ALLOWED {
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
+    }
+}
+
+async fn run_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_seconds: u64,
+    policy: Option<&SandboxPolicy>,
+    scrub_env: bool,
+) -> TvResult<SandboxOutput> {
+    let mut command = base_command(program, args, cwd);
+    if scrub_env {
+        allowed_env(&mut command);
+    }
+    #[cfg(unix)]
+    if let Some(policy) = policy {
+        let policy = policy.clone();
+        unsafe {
+            command.pre_exec(move || apply_unix_limits(&policy));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = policy;
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| TvError::Tool(format!("could not start `{program}`: {error}")))?;
+    #[cfg(windows)]
+    let _job = match policy {
+        Some(policy) => match windows_job::attach(&child, policy) {
+            Ok(job) => Some(job),
+            Err(error) => {
+                let _ = child.start_kill();
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(timeout_seconds.max(1)),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| TvError::Tool(format!("command timed out after {timeout_seconds}s")))?
+    .map_err(|error| TvError::Tool(format!("command failed: {error}")))?;
+    let backend = if policy.is_some() {
+        #[cfg(windows)]
+        {
+            "process+job-object"
+        }
+        #[cfg(unix)]
+        {
+            "process+rlimit"
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            "process"
+        }
+    } else {
+        "off"
+    };
+    Ok(SandboxOutput {
+        success: output.status.success(),
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        backend: backend.into(),
+    })
+}
+
+async fn run_bwrap(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_seconds: u64,
+    policy: &SandboxPolicy,
+) -> TvResult<SandboxOutput> {
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap = which::which("bwrap")
+            .map_err(|error| TvError::Policy(format!("bubblewrap unavailable: {error}")))?;
+        let cwd_text = cwd.to_string_lossy().to_string();
+        let mut command = Command::new(bwrap);
+        command
+            .arg("--die-with-parent")
+            .arg("--new-session")
+            .arg("--unshare-all")
+            .arg("--ro-bind")
+            .arg("/")
+            .arg("/")
+            .arg("--dev")
+            .arg("/dev")
+            .arg("--proc")
+            .arg("/proc")
+            .arg("--tmpfs")
+            .arg("/tmp")
+            .arg("--bind")
+            .arg(&cwd_text)
+            .arg(&cwd_text)
+            .arg("--chdir")
+            .arg(&cwd_text);
+        if policy.allow_network {
+            command.arg("--share-net");
+        }
+        command
+            .arg("--")
+            .arg(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        allowed_env(&mut command);
+        let output = tokio::time::timeout(
+            Duration::from_secs(timeout_seconds.max(1)),
+            command.output(),
+        )
+        .await
+        .map_err(|_| {
+            TvError::Tool(format!(
+                "sandboxed command timed out after {timeout_seconds}s"
+            ))
+        })?
+        .map_err(|error| TvError::Tool(format!("bubblewrap failed: {error}")))?;
+        Ok(SandboxOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            backend: "bwrap".into(),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (program, args, cwd, timeout_seconds, policy);
+        Err(TvError::Policy(
+            "bubblewrap is only available on Linux".into(),
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn apply_unix_limits(policy: &SandboxPolicy) -> std::io::Result<()> {
+    unsafe {
+        let cpu = libc::rlimit {
+            rlim_cur: policy.cpu_seconds as libc::rlim_t,
+            rlim_max: policy.cpu_seconds as libc::rlim_t,
+        };
+        if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let memory = (policy.memory_mb * 1024 * 1024) as libc::rlim_t;
+        let address_space = libc::rlimit {
+            rlim_cur: memory,
+            rlim_max: memory,
+        };
+        if libc::setrlimit(libc::RLIMIT_AS, &address_space) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+
+    use tokio::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    use super::SandboxPolicy;
+    use tv_core::{TvError, TvResult};
+
+    pub struct JobHandle(HANDLE);
+
+    // A Windows job handle is process-wide and can be closed from any thread.
+    unsafe impl Send for JobHandle {}
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn attach(child: &Child, policy: &SandboxPolicy) -> TvResult<JobHandle> {
+        let pid = child
+            .id()
+            .ok_or_else(|| TvError::Tool("child process has no pid".into()))?;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(TvError::Tool("CreateJobObjectW failed".into()));
+            }
+            let handle = JobHandle(job);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.BasicLimitInformation.ActiveProcessLimit = policy.max_processes;
+            info.ProcessMemoryLimit = (policy.memory_mb * 1024 * 1024) as usize;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return Err(TvError::Tool("SetInformationJobObject failed".into()));
+            }
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                return Err(TvError::Tool("OpenProcess for sandbox failed".into()));
+            }
+            let assigned = AssignProcessToJobObject(job, process);
+            CloseHandle(process);
+            if assigned == 0 {
+                return Err(TvError::Tool(
+                    "AssignProcessToJobObject failed; command was not sandboxed".into(),
+                ));
+            }
+            Ok(handle)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn process_sandbox_runs_and_reports_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Process,
+            memory_mb: 1024,
+            cpu_seconds: 30,
+            max_processes: 16,
+            allow_network: false,
+        };
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C".to_string(), "echo sandboxed".to_string()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".to_string(), "echo sandboxed".to_string()]);
+        let output = run(program, &args, temp.path(), 30, &policy).await.unwrap();
+        assert!(output.success, "stderr: {}", output.stderr);
+        assert!(output.stdout.contains("sandboxed"));
+        assert!(output.backend.contains("process"));
+    }
+
+    #[test]
+    fn strict_is_explicit_about_platform_support() {
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Strict,
+            memory_mb: 1024,
+            cpu_seconds: 30,
+            max_processes: 16,
+            allow_network: false,
+        };
+        let backend = choose_backend(&policy.mode);
+        if cfg!(target_os = "linux") && which::which("bwrap").is_ok() {
+            assert_eq!(backend.unwrap(), Backend::Bwrap);
+        } else {
+            assert!(backend.is_err());
+        }
+    }
+}

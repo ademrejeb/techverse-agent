@@ -13,4 +13,6 @@ Initial vertical slice:
 
 Added after the initial slice: SSE streaming CLI, offline `tv eval`, live integration probe, git-installed/updatable skills, TRICS diagnostics in the VS Code client, and the suite `/agent` console/health card.
 
-Known gaps: embeddings, model-quality eval/benchmarks, prompt caching, OAuth MCP, OS sandbox.
+Added optional provider embeddings with local cosine memory retrieval and a best-effort OS sandbox (Windows Job Object, Unix rlimits, Linux bwrap).
+
+Known gaps: model-quality eval/benchmarks, prompt caching, OAuth MCP, container/AppContainer-grade sandbox and network egress enforcement.

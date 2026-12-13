@@ -182,3 +182,56 @@ mod stream_tests {
         assert_eq!(usage.unwrap().input_tokens, 3);
     }
 }
+
+#[cfg(test)]
+mod embedding_tests {
+    use std::collections::BTreeMap;
+
+    use axum::{routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use tv_core::Provider;
+
+    use super::openai::OpenAiProvider;
+
+    async fn mock_embeddings() -> String {
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "embed-model");
+                assert_eq!(body["input"].as_array().unwrap().len(), 2);
+                Json(json!({
+                    "data": [
+                        {"embedding": [1.0, 0.0, 0.5]},
+                        {"embedding": [0.0, 1.0, 0.5]}
+                    ],
+                    "model": "embed-model"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn openai_embeddings_parse_vectors() {
+        let base_url = mock_embeddings().await;
+        let provider = OpenAiProvider::new(
+            "mock",
+            base_url,
+            Some("k".into()),
+            BTreeMap::new(),
+            None,
+            10,
+        )
+        .unwrap();
+        let vectors = provider
+            .embed("embed-model", &["first".into(), "second".into()])
+            .await
+            .unwrap();
+        assert_eq!(vectors.len(), 2);
+        assert_eq!(vectors[0], vec![1.0, 0.0, 0.5]);
+        assert_eq!(vectors[1], vec![0.0, 1.0, 0.5]);
+    }
+}

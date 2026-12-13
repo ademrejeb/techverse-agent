@@ -126,11 +126,19 @@ allowed_commands = []
 denied_commands = ["rm", "del", "format", "shutdown"]
 require_approval_for_writes = true
 require_approval_for_shell = true
+sandbox = "auto"             # off | process | auto | strict
+sandbox_memory_mb = 2048
+sandbox_cpu_seconds = 300
+sandbox_max_processes = 64
 
 [memory]
 enabled = true
 max_records = 10000
 retrieve_limit = 5
+# Optional semantic memory. Both fields must be set together.
+embedding_provider = "ollama"
+embedding_model = "nomic-embed-text"
+embedding_min_score = 0.25
 
 [integrations.vaulta]
 enabled = true
@@ -216,4 +224,6 @@ need quotes: `tv config set default_profile '"reviewer"'`.
 - Context max must be positive; utilization must be `0.1..=1.0`.
 - Every enabled provider needs a non-empty base URL.
 - Every profile needs non-empty instructions.
+- Embedding provider/model must be set together; the provider must exist.
+- Sandbox memory/CPU/process limits must be positive.
 - MCP stdio servers need a command; HTTP servers need a URL.

@@ -6,3 +6,7 @@ approval = "ask"
 [security]
 permission = "workspace-write"
 denied_commands = ["rm", "del", "format", "shutdown"]
+sandbox = "auto"
+sandbox_memory_mb = 2048
+sandbox_cpu_seconds = 300
+sandbox_max_processes = 64

@@ -235,10 +235,12 @@ impl AgentRuntime {
             integrations: self.integrations.clone(),
             memory: self.memory.clone(),
             skills: self.skills.clone(),
+            sandbox: crate::sandbox::SandboxPolicy::from(&self.config.security),
         };
 
         let system = self.system_prompt(&task, mode);
         let tools = self.tools.definitions(&self.tool_allowlist);
+        let memory_notes = self.retrieve_memories(&task).await;
         let mut model = self.select_model(&task, mode, &conversation, &tools)?;
         let mut provider = self.registry.provider(&model.provider)?;
         let mut escalations = 0u32;
@@ -303,17 +305,18 @@ impl AgentRuntime {
             events.push(RunEvent::State {
                 state: "retrieving_context".into(),
             });
-            let pack = match self.build_context(&system, &conversation, &tools, &model, &task) {
-                Ok(pack) => pack,
-                Err(context_error) => {
-                    status = "context_failed".into();
-                    error = Some(context_error.to_string());
-                    events.push(RunEvent::Error {
-                        message: context_error.to_string(),
-                    });
-                    break;
-                }
-            };
+            let pack =
+                match self.build_context(&system, &conversation, &tools, &model, &memory_notes) {
+                    Ok(pack) => pack,
+                    Err(context_error) => {
+                        status = "context_failed".into();
+                        error = Some(context_error.to_string());
+                        events.push(RunEvent::Error {
+                            message: context_error.to_string(),
+                        });
+                        break;
+                    }
+                };
             last_context = ContextReport {
                 used_tokens: pack.used_tokens,
                 budget_tokens: pack.budget_tokens,
@@ -422,7 +425,12 @@ impl AgentRuntime {
                         AgentMode::Plan | AgentMode::Review | AgentMode::Research
                     )
                 {
-                    let results = run_verification(&verification_commands, &self.workspace).await;
+                    let results = run_verification(
+                        &verification_commands,
+                        &self.workspace,
+                        &tool_context.sandbox,
+                    )
+                    .await;
                     let failed = results.iter().any(|result| !result.success);
                     for result in &results {
                         events.push(RunEvent::Verification {
@@ -709,20 +717,56 @@ impl AgentRuntime {
         Ok(decision.model)
     }
 
-    fn build_context(
-        &self,
-        system: &str,
-        conversation: &[Message],
-        tools: &[ToolDefinition],
-        model: &ModelProfile,
-        task: &str,
-    ) -> TvResult<tv_core::token::ContextPack> {
-        let normalized = normalize_conversation(conversation);
+    async fn retrieve_memories(&self, task: &str) -> Vec<String> {
+        if !self.config.memory.enabled {
+            return Vec::new();
+        }
         let project = self.workspace.file_name().and_then(|value| value.to_str());
-        let memories = self
+        let limit = self.config.context.memory_results.max(1);
+        let mut records: Vec<tv_core::models::MemoryRecord> = Vec::new();
+        if let (Some(provider_name), Some(model)) = (
+            self.config.memory.embedding_provider.as_deref(),
+            self.config.memory.embedding_model.as_deref(),
+        ) {
+            match self.registry.provider(provider_name) {
+                Ok(provider) => match provider.embed(model, &[task.to_string()]).await {
+                    Ok(vectors) if !vectors.is_empty() => {
+                        match self.memory.semantic_search(
+                            project,
+                            &vectors[0],
+                            model,
+                            limit,
+                            self.config.memory.embedding_min_score,
+                        ) {
+                            Ok(hits) => records = hits,
+                            Err(error) => {
+                                warn!(error = %error, "semantic memory search failed; using lexical retrieval")
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        warn!("embedding provider returned no vectors; using lexical retrieval")
+                    }
+                    Err(error) => {
+                        warn!(error = %error, "embedding request failed; using lexical retrieval")
+                    }
+                },
+                Err(error) => {
+                    warn!(error = %error, "embedding provider unavailable; using lexical retrieval")
+                }
+            }
+        }
+        for record in self
             .memory
-            .search_memories(project, task, self.config.context.memory_results)
+            .search_memories(project, task, limit)
             .unwrap_or_default()
+        {
+            if !records.iter().any(|existing| existing.id == record.id) {
+                records.push(record);
+            }
+        }
+        records.truncate(limit);
+        records
             .into_iter()
             .map(|memory| {
                 format!(
@@ -730,7 +774,18 @@ impl AgentRuntime {
                     memory.kind, memory.content, memory.source, memory.confidence
                 )
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn build_context(
+        &self,
+        system: &str,
+        conversation: &[Message],
+        tools: &[ToolDefinition],
+        model: &ModelProfile,
+        memories: &[String],
+    ) -> TvResult<tv_core::token::ContextPack> {
+        let normalized = normalize_conversation(conversation);
         let budget = ContextBudget {
             max_context: self
                 .config
@@ -751,7 +806,7 @@ impl AgentRuntime {
                 history: &normalized,
                 task: None,
                 tools,
-                memories: &memories,
+                memories,
             },
             &budget,
         )?;
@@ -918,37 +973,27 @@ fn redact_message(message: Message) -> Message {
     message
 }
 
-async fn run_verification(commands: &[String], workspace: &Path) -> Vec<VerificationResult> {
+async fn run_verification(
+    commands: &[String],
+    workspace: &Path,
+    sandbox: &crate::sandbox::SandboxPolicy,
+) -> Vec<VerificationResult> {
     let mut results = Vec::new();
     for command in commands {
         let started = Instant::now();
-        let output = if cfg!(windows) {
-            tokio::process::Command::new("cmd")
-                .arg("/C")
-                .arg(command)
-                .current_dir(workspace)
-                .output()
-                .await
-        } else {
-            tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(workspace)
-                .output()
-                .await
-        };
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C".to_string(), command.clone()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".to_string(), command.clone()]);
+        let result = crate::sandbox::run(program, &args, workspace, 300, sandbox).await;
         let duration_ms = started.elapsed().as_millis() as u64;
-        match output {
+        match result {
             Ok(output) => results.push(VerificationResult {
                 command: command.clone(),
-                success: output.status.success(),
-                exit_code: output.status.code(),
+                success: output.success,
+                exit_code: output.code,
                 output: tv_core::util::truncate_chars(
-                    &redact(&format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    )),
+                    &redact(&format!("{}{}", output.stdout, output.stderr)),
                     50_000,
                 ),
                 duration_ms,
@@ -957,7 +1002,7 @@ async fn run_verification(commands: &[String], workspace: &Path) -> Vec<Verifica
                 command: command.clone(),
                 success: false,
                 exit_code: None,
-                output: format!("could not start verification command: {error}"),
+                output: format!("sandbox failed: {error}"),
                 duration_ms,
             }),
         }
@@ -1064,7 +1109,14 @@ mod tests {
         } else {
             "true".to_string()
         };
-        let results = run_verification(&[command], temp.path()).await;
+        let policy = crate::sandbox::SandboxPolicy {
+            mode: tv_core::models::SandboxMode::Process,
+            memory_mb: 1024,
+            cpu_seconds: 30,
+            max_processes: 16,
+            allow_network: false,
+        };
+        let results = run_verification(&[command], temp.path(), &policy).await;
         assert!(results[0].success);
     }
 }
