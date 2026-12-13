@@ -475,9 +475,9 @@ More docs:
   reconnects are not implemented.
 - The VS Code extension is a thin client; diagnostics and impact are delegated
   to the read-only TRICS editor/Atlas protocol, not reimplemented.
-- Docker sandboxing requires Docker Desktop/Engine and an appropriate image;
-  it is optional and explicit, not always-on. It was live-tested with
-  `alpine:latest` on this machine.
+- Docker sandboxing requires Docker Desktop/Engine in **Linux-container mode**
+  and an appropriate image; it was live-tested with `alpine:latest`. Windows
+  containers do not support the same read-only/tmpfs flags.
 - Provider presets are compatibility hints. Capabilities and pricing must be
   verified for the model you route to.
 

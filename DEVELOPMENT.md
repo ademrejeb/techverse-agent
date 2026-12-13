@@ -81,8 +81,9 @@ token usage and verifies that the run/report/recording were persisted.
   checks capabilities/status; the workspace binaries are available).
 - Interactive authorization-code MCP OAuth and resources/prompts/sampling.
   OAuth client-credentials and HTTP reconnect retry are implemented.
-- Windows Job Object remains containment, not AppContainer/VM isolation;
-  Docker sandbox/Lens were live-tested but require a running daemon. Network isolation is
+- Windows Job Object remains containment, not AppContainer/VM isolation.
+  Docker sandbox/Lens were live-tested in Linux-container mode; Windows
+  containers are not supported by the current Docker flags. Network isolation is
   bwrap/Docker only.
 - Detached signatures use a registry/pinned Ed25519 key; key distribution and
   marketplace policy are not provided.

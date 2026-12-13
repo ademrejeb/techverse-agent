@@ -33,7 +33,8 @@ not a prompt instruction.
   - Docker: `--network none` (unless explicitly allowed), memory/CPU/pid
     limits, read-only root, tmpfs, no-new-privileges and all capabilities
     dropped. The configured image must contain the tools being run. This backend
-    was live-tested with `alpine:latest`.
+    was live-tested with `alpine:latest` in Linux-container mode; Windows
+    containers do not support the same read-only flags.
   The backend is recorded in the tool result. `strict` fails explicitly when
   bubblewrap is unavailable.
 - **Local API** binds loopback. `tv serve` denies writes unless `--allow-writes`

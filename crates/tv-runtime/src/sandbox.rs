@@ -511,9 +511,11 @@ mod tests {
     #[tokio::test]
     async fn docker_backend_runs_when_a_daemon_is_available() {
         let available = std::process::Command::new("docker")
-            .args(["info", "--format", "{{.ServerVersion}}"])
+            .args(["info", "--format", "{{.OSType}}"])
             .output()
-            .map(|output| output.status.success())
+            .map(|output| {
+                output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "linux"
+            })
             .unwrap_or(false);
         if !available {
             return;
