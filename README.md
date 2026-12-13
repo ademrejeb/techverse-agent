@@ -233,10 +233,14 @@ tv          # opens the TUI in an interactive terminal, otherwise prints status
 The TUI is a streaming agent session, not a dashboard. Type a task and press
 Enter; assistant deltas appear live, tool calls are shown, and write/shell/MCP
 actions open an approval modal. Slash commands: `/help`, `/status`, `/models`,
-`/clear`, `/new`, `/quit`. Keys: Enter send, Ctrl+C quit, Esc cancel a running
-task or clear input, PgUp/PgDn scroll. Each task resumes the session id returned
-by the runtime, so follow-up messages keep context. Approvals are explicit: the
-modal shows the tool, risk level, command or path, and `y`/`n` decides.
+`/model <n|key|auto>`, `/tools`, `/sessions`, `/resume <id>`, `/export [path]`,
+`/clear`, `/new`, `/quit`. Keys: Enter send, Shift+Enter newline, Ctrl+K command
+palette, `?` help, Ctrl+C quit, Esc cancel a running task or clear input,
+PgUp/PgDn scroll, Up/Down prompt history. Each task resumes the session id
+returned by the runtime, so follow-up messages keep context. Approvals are
+explicit: the modal shows the tool, risk level, command or path, and `y`/`n`
+decides. Tool results are summarized in the transcript; full raw JSON is not
+dumped into the terminal.
 
 ## Providers and routing
 

@@ -478,9 +478,26 @@ impl Tool for TricsStatus {
             .trics
             .status_json(Some(&context.workspace))
             .await?;
+        let summary = tv_integrations::trics::summarize_status(&value);
+        let files = value.get("files").and_then(Value::as_u64).unwrap_or(0);
+        let open = value
+            .pointer("/findings/open")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let high = value
+            .pointer("/findings/high")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let containers = value
+            .pointer("/docker/containers")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let content = format!(
+            "{summary}\nfiles={files} open_findings={open} high_findings={high} containers={containers}"
+        );
         Ok(ToolResult {
             ok: true,
-            content: serde_json::to_string_pretty(&value)?,
+            content,
             metadata: Value::Null,
         })
     }

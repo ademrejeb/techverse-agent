@@ -21,6 +21,12 @@ pub enum StreamEvent {
     Done {
         usage: crate::models::Usage,
     },
+    ToolResult {
+        id: String,
+        name: String,
+        ok: bool,
+        output: String,
+    },
 }
 
 #[async_trait]

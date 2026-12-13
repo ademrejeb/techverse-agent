@@ -14,8 +14,10 @@ tv tui
 
 `tv` with no subcommand opens the TUI when attached to a terminal; otherwise it
 prints a status summary. `tv tui` is explicit. The TUI is an interactive,
-streaming agent chat with explicit tool approvals and `/help`, `/status`,
-`/models`, `/clear`, `/new` and `/quit` commands.
+streaming agent chat with explicit tool approvals. Commands include `/help`,
+`/status`, `/models`, `/model <n|key|auto>`, `/tools`, `/sessions`,
+`/resume <id>`, `/export [path]`, `/clear`, `/new` and `/quit`. The palette is
+Ctrl+K; Shift+Enter inserts a newline; Up/Down recalls prompts.
 
 ## Providers
 
@@ -61,7 +63,8 @@ tv run --profile engineer --mode autonomous --workspace PATH "task"
 tv run "task" --yes                 # explicit non-interactive approval
 tv run "task" --verify "cargo test" --verify "cargo clippy"
 tv run --resume <session-id>        # continue with the session's last user task
-tv run "task" --session <id>        # explicit session id
+tv run "task" --session <id>        # continue a persisted session id
+tv run --model ollama/qwen2.5-coder:7b "task"  # pin a configured model
 tv run --stream "task"              # stream model deltas when supported
 tv plan "task"                      # read-only plan mode
 ```

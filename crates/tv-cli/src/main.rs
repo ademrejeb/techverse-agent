@@ -33,21 +33,35 @@ use tv_runtime::{
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
-        )
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .compact()
-        .init();
     let cli = Cli::parse();
+    let interactive = cli.command.is_none() || matches!(cli.command, Some(Command::Tui));
+    let tui_mode = interactive && !cli.json && std::io::stdout().is_terminal();
+    init_tracing(tui_mode);
     match execute(cli).await {
         Ok(code) => ExitCode::from(code as u8),
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn init_tracing(quiet: bool) {
+    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    if quiet {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_target(false)
+            .with_writer(std::io::sink)
+            .compact()
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .compact()
+            .init();
     }
 }
 
@@ -963,6 +977,7 @@ async fn run_command(
     .await?;
     let mut options = RunOptions::new(args.task.join(" "));
     options.mode = forced_mode.or_else(|| args.mode.map(AgentMode::from));
+    options.model = args.model;
     options.session_id = args.session;
     options.resume = args.resume;
     options.verification_commands = args.verify;

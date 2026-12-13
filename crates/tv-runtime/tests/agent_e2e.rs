@@ -304,3 +304,188 @@ async fn runtime_retrieves_semantic_memory() {
         "memory was not injected into the model context"
     );
 }
+
+#[tokio::test]
+async fn session_id_continues_messages_and_model_pin_is_honored() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let counter = counter.clone();
+            async move {
+                let turn = counter.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(body["model"], "mock-model");
+                if turn == 0 {
+                    Json(json!({
+                        "model": "mock-model",
+                        "choices": [{"message": {"role": "assistant", "content": "first answer"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 2}
+                    }))
+                } else {
+                    let messages = body["messages"].as_array().unwrap();
+                    assert!(
+                        messages.iter().any(|message| {
+                            message["role"] == "assistant"
+                                && message["content"].as_str() == Some("first answer")
+                        }),
+                        "second run must load the persisted session: {body}"
+                    );
+                    Json(json!({
+                        "model": "mock-model",
+                        "choices": [{"message": {"role": "assistant", "content": "second answer"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 2}
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url: format!("http://{addr}/v1"),
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 10,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        tools: true,
+        structured_output: true,
+        ..Default::default()
+    });
+    config.execution.approval = ApprovalMode::Allow;
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths,
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: true }),
+    })
+    .await
+    .unwrap();
+
+    let mut first = RunOptions::new("remember the first answer");
+    first.session_id = Some("continuity-test".into());
+    first.model = Some("mock/mock-model".into());
+    let first_report = runtime.run(first).await.unwrap();
+    assert_eq!(first_report.answer, "first answer");
+
+    let mut second = RunOptions::new("what came before?");
+    second.session_id = Some("continuity-test".into());
+    second.model = Some("mock/mock-model".into());
+    let second_report = runtime.run(second).await.unwrap();
+    assert_eq!(second_report.answer, "second answer");
+}
+
+#[tokio::test]
+async fn duplicate_tool_calls_are_blocked_and_finalized() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let counter = counter.clone();
+            async move {
+                let turn = counter.fetch_add(1, Ordering::SeqCst);
+                if turn < 3 {
+                    assert!(!body["tools"].as_array().unwrap().is_empty());
+                    Json(json!({
+                        "model": "mock-model",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": format!("call_{turn}"),
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": "{\"path\":\"README.md\"}"}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 8}
+                    }))
+                } else {
+                    assert!(
+                        body["tools"].as_array().map(Vec::is_empty).unwrap_or(true),
+                        "tools must be disabled after repeated duplicate calls: {body}"
+                    );
+                    Json(json!({
+                        "model": "mock-model",
+                        "choices": [{"message": {"role": "assistant", "content": "final answer"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 2}
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("README.md"), "hello").unwrap();
+    let mut config = Config::default();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url: format!("http://{addr}/v1"),
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 10,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        tools: true,
+        structured_output: true,
+        ..Default::default()
+    });
+    config.profiles.get_mut("engineer").unwrap().tools = vec!["read_file".into()];
+    config.execution.approval = ApprovalMode::Allow;
+    config.execution.max_iterations = 8;
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths,
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: true }),
+    })
+    .await
+    .unwrap();
+    let report = runtime
+        .run(RunOptions::new("read the README"))
+        .await
+        .unwrap();
+    assert_eq!(report.status, "completed", "error: {:?}", report.error);
+    assert_eq!(report.answer, "final answer");
+    assert_eq!(report.tool_calls, 2, "third duplicate must be blocked");
+}

@@ -1,0 +1,12 @@
+[project]
+name = "techverse-agent"
+description = ""
+
+[atlas]
+enabled = true
+
+[lens]
+enabled = true
+
+[guard]
+enabled = true

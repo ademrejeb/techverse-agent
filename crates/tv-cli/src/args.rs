@@ -123,6 +123,10 @@ pub struct RunArgs {
     pub task: Vec<String>,
     #[arg(long)]
     pub profile: Option<String>,
+    /// Pin a configured model key for this run (for example
+    /// `ollama/qwen2.5-coder:7b`). Omit to use routing.
+    #[arg(long)]
+    pub model: Option<String>,
     #[arg(long, value_enum)]
     pub mode: Option<ModeArg>,
     #[arg(long)]
