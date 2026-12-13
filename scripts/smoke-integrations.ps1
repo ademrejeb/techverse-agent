@@ -30,14 +30,19 @@ if ($LASTEXITCODE -ne 0) { throw "trics config failed" }
 if ($LASTEXITCODE -ne 0) { throw "replay config failed" }
 Set-Content -Path (Join-Path $project "src/main.rs") -Value 'fn main() { println!("hello"); }'
 Set-Content -Path (Join-Path $project "README.md") -Value "# integration probe"
+& $vaulta add "docker compose up -d" --name "Rebuild services" --json | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "vaulta add failed" }
 Push-Location $project
 try {
     & $trics init --json | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "trics init failed" }
     & $trics atlas index . --json | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "trics index failed" }
-    & $tv --config $config integrations --probe
+    $probe = & $tv --config $config integrations --probe --query docker
     if ($LASTEXITCODE -ne 0) { throw "integration probe failed" }
+    if (-not ($probe -match "vaulta.search") -or -not ($probe -match "trics.impact")) {
+        throw "search/impact probe did not report both adapters"
+    }
     Write-Host "PASS: live Vaulta and TRICS adapters responded" -ForegroundColor Green
 } finally {
     Pop-Location

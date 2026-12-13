@@ -115,7 +115,15 @@ impl AnthropicProvider {
             "messages": messages,
         });
         if !system.is_empty() {
-            body["system"] = json!(system);
+            if request.prompt_cache {
+                body["system"] = json!([{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"}
+                }]);
+            } else {
+                body["system"] = json!(system);
+            }
         }
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
@@ -302,5 +310,39 @@ impl Provider for AnthropicProvider {
             self.id,
             models.len()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(prompt_cache: bool) -> ChatRequest {
+        ChatRequest {
+            model: "claude-test".into(),
+            messages: vec![Message::system("stable system"), Message::user("hello")],
+            tools: vec![],
+            temperature: None,
+            max_tokens: Some(128),
+            response_format: None,
+            stream: false,
+            prompt_cache,
+        }
+    }
+
+    #[test]
+    fn prompt_cache_adds_anthropic_cache_control() {
+        let provider = AnthropicProvider::new(
+            "anthropic",
+            "https://api.anthropic.com",
+            "test",
+            BTreeMap::new(),
+            10,
+        )
+        .unwrap();
+        let cached = provider.body(&request(true));
+        assert_eq!(cached["system"][0]["cache_control"]["type"], "ephemeral");
+        let plain = provider.body(&request(false));
+        assert_eq!(plain["system"], "stable system");
     }
 }

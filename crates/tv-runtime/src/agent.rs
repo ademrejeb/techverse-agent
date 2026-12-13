@@ -281,6 +281,7 @@ impl AgentRuntime {
         });
 
         let mut total_usage = Usage::default();
+        let mut tool_names = Vec::new();
         let mut last_context = ContextReport::default();
         let mut verification: Vec<VerificationResult> = Vec::new();
         let mut verification_rounds = 0u32;
@@ -340,6 +341,7 @@ impl AgentRuntime {
                 max_tokens: Some(model.max_output_tokens.min(8192)),
                 response_format: None,
                 stream: false,
+                prompt_cache: self.config.context.prompt_cache,
             };
             let mut response = None;
             let mut last_error = None;
@@ -465,6 +467,7 @@ impl AgentRuntime {
                     });
                     break;
                 }
+                tool_names.push(call.name.clone());
                 events.push(RunEvent::ToolCall {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -518,6 +521,7 @@ impl AgentRuntime {
             usage: total_usage,
             iterations: budget.iterations,
             tool_calls: budget.tool_calls,
+            tool_names,
             verification: verification.clone(),
             context: last_context,
             started_at,
@@ -1115,6 +1119,7 @@ mod tests {
             cpu_seconds: 30,
             max_processes: 16,
             allow_network: false,
+            docker_image: None,
         };
         let results = run_verification(&[command], temp.path(), &policy).await;
         assert!(results[0].success);

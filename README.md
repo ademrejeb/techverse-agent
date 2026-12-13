@@ -42,11 +42,11 @@ runtime as the product:
 | Agent state loop, context budgets, tool loop | Implemented | end-to-end test with a mock model |
 | Streaming CLI + SSE API (SSE providers) | Implemented | provider/runtime/CLI/server streaming tests |
 | Optional semantic memory | Implemented | provider embeddings + cosine memory + runtime injection tests |
-| OS process sandbox | Implemented | Windows Job Object / Unix rlimits / Linux bwrap; sandbox tests |
-| Offline harness eval | Implemented | `tv eval`, CLI smoke test |
+| OS sandbox | Implemented | Windows Job Object / Unix rlimits / Linux bwrap / optional Docker; sandbox tests |
+| Offline harness eval + trajectory suites | Implemented | `tv eval`, `tv eval --suite`, mock suite test |
 | Workspace tools (read/list/search/write/run/git) | Implemented | tool tests |
 | Approval policy and path safety | Implemented | policy/tool tests |
-| Skills (`SKILL.md` frontmatter, lazy load, local/git install, update) | Implemented | skill parser/install tests |
+| Skills (`SKILL.md` frontmatter, lazy load, local/git install, update, remote registry with SHA-256 pins) | Implemented | skill parser/install/registry tests |
 | MCP stdio + HTTP (initialize, tools/list, tools/call) | Implemented | HTTP MCP integration test |
 | Vaulta adapter (read-only search/show/list) | Implemented | contract parsing test + live probe |
 | TRICS adapter (status/editor/search/impact) | Implemented | contract parsing test + live probe |
@@ -56,7 +56,7 @@ runtime as the product:
 | Local HTTP API for editors | Implemented | server health test |
 | Read-only Ratatui dashboard | Implemented | `cargo check`; terminal UI not automated |
 | VS Code thin client + TRICS diagnostics/impact | Implemented (plain JS) | static extension; diagnostics map TRICS editor protocol |
-| Model-quality eval/benchmarks, prompt caching, OAuth MCP | Not implemented | roadmap; offline invariant eval exists |
+| Prompt caching and MCP OAuth | Implemented where the provider/server supports it | Anthropic cache markers, OpenAI automatic, OAuth client-credentials test |
 
 Nothing in the repository is a mock success response. Unavailable integrations
 fail explicitly and are reported as unavailable.
@@ -213,7 +213,8 @@ tv chat --profile engineer
 ```bash
 tv status
 tv doctor
-tv eval                 # offline harness invariant checks, not model quality
+tv eval                 # offline harness invariant checks
+tv eval --suite evals/example.json   # real model/trajectory scoring
 tv integrations --probe # Vaulta/TRICS/Replay live adapter probe
 tv --json status
 tv agent list
@@ -310,7 +311,8 @@ Commands are sandboxed by default:
 
 ```toml
 [security]
-sandbox = "auto"            # off | process | auto | strict
+sandbox = "auto"            # off | process | auto | strict | docker
+# sandbox_docker_image = "rust:1.85-bookworm"
 sandbox_memory_mb = 2048
 sandbox_cpu_seconds = 300
 sandbox_max_processes = 64
@@ -338,6 +340,8 @@ Run the narrowest relevant test first...
 ```bash
 tv skill install ./skills/rust-verification
 tv skill install --git https://github.com/example/skills --ref main
+tv skill search verification --registry https://example/skills.json
+tv skill install --registry https://example/skills.json --name rust-verification --sha256 <hex>
 tv skill update rust-verification
 tv skill list
 tv skill inspect rust-verification
@@ -453,18 +457,22 @@ More docs:
   transparently to non-streaming. `POST /v1/run/stream` exposes SSE events.
 - Semantic memory is optional and currently uses a bounded local cosine scan,
   not an ANN/vector index. Without an embedding provider it is lexical FTS5.
-- The process sandbox limits memory/CPU/process count but is not a container:
-  filesystem and network isolation require Linux bwrap (`strict`) and Docker/
-  OS-level isolation is still a future hardening item.
-- No prompt/KV cache orchestration, speculative decoding or hardware profiler.
+- Windows Job Object/Unix rlimit containment is not a container. Linux bwrap
+  and the optional Docker backend provide filesystem/network isolation. The
+  Docker backend was not exercised on this machine because no daemon is
+  available; it requires an image containing the tools you run.
+- Prompt caching is provider-specific: Anthropic explicit markers; OpenAI
+  automatic. KV-cache control, speculative decoding and hardware profiling are
+  still absent.
 - `tv eval` checks harness invariants offline; it is not a model-quality or
   trajectory benchmark. No LLM quality benchmark is claimed.
-- MCP supports stdio and basic HTTP JSON-RPC; OAuth and resumable HTTP sessions
-  are not implemented.
+- MCP supports stdio, HTTP JSON-RPC, session-id propagation and OAuth
+  client-credentials. Interactive authorization-code OAuth and resumable HTTP
+  reconnects are not implemented.
 - The VS Code extension is a thin client; diagnostics and impact are delegated
   to the read-only TRICS editor/Atlas protocol, not reimplemented.
-- Windows Job Object/Unix rlimit containment is not equivalent to AppContainer
-  or a VM boundary.
+- Docker sandboxing requires Docker Desktop/Engine and an appropriate image;
+  it is not an always-on daemon and was not live-tested here.
 - Provider presets are compatibility hints. Capabilities and pricing must be
   verified for the model you route to.
 

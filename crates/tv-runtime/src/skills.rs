@@ -24,6 +24,51 @@ struct SkillSource {
 
 const SOURCE_FILE: &str = ".tv-skill-source.json";
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RegistryEntry {
+    pub name: String,
+    pub description: String,
+    pub git: String,
+    #[serde(default)]
+    pub reference: String,
+    /// SHA-256 of the installed SKILL.md, not a cryptographic signature.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SkillRegistryIndex {
+    #[serde(default)]
+    pub skills: Vec<RegistryEntry>,
+}
+
+pub async fn fetch_registry(url: &str) -> TvResult<SkillRegistryIndex> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|error| TvError::Config(error.to_string()))?;
+    let response = client
+        .get(url)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|error| TvError::Integration(format!("skill registry unavailable: {error}")))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| TvError::Integration(error.to_string()))?;
+    if !status.is_success() {
+        return Err(TvError::Integration(format!(
+            "skill registry returned HTTP {}: {}",
+            status.as_u16(),
+            tv_core::util::truncate_chars(&text, 400)
+        )));
+    }
+    serde_json::from_str(&text)
+        .map_err(|error| TvError::Integration(format!("invalid skill registry JSON: {error}")))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SkillRegistry {
     skills: Vec<Skill>,
@@ -231,6 +276,14 @@ impl SkillRegistry {
         self.skills.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
+    pub fn verify_skill_sha256(&self, name: &str, expected: &str) -> TvResult<bool> {
+        let skill = self
+            .get(name)
+            .ok_or_else(|| TvError::NotFound(format!("skill `{name}`")))?;
+        let actual = crate::tools::sha256_hex(&std::fs::read(&skill.path)?);
+        Ok(actual.eq_ignore_ascii_case(expected))
+    }
+
     pub fn remove(&mut self, name: &str) -> TvResult<bool> {
         let Some(index) = self.skills.iter().position(|skill| skill.name == name) else {
             return Ok(false);
@@ -431,6 +484,42 @@ mod tests {
             .update_git("git-skill", &temp.path().join("installed"))
             .unwrap();
         assert_eq!(updated.name, "git-skill");
+    }
+
+    #[tokio::test]
+    async fn registry_manifest_can_be_fetched() {
+        use axum::{routing::get, Json, Router};
+        let app = Router::new().route(
+            "/registry.json",
+            get(|| async {
+                Json(serde_json::json!({
+                    "skills": [{
+                        "name": "remote-skill",
+                        "description": "remote test",
+                        "git": "https://example.invalid/repo",
+                        "reference": "main",
+                        "sha256": "00"
+                    }]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let index = fetch_registry(&format!("http://{addr}/registry.json"))
+            .await
+            .unwrap();
+        assert_eq!(index.skills[0].name, "remote-skill");
+        assert_eq!(index.skills[0].sha256.as_deref(), Some("00"));
+    }
+
+    #[test]
+    fn registry_manifest_parses() {
+        let index: SkillRegistryIndex = serde_json::from_str(
+            r#"{"skills":[{"name":"a","description":"d","git":"https://example/a","reference":"main","sha256":"aa"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(index.skills[0].name, "a");
     }
 
     #[test]

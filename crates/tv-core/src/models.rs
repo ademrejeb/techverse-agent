@@ -114,6 +114,10 @@ pub struct ChatRequest {
     pub response_format: Option<Value>,
     #[serde(default)]
     pub stream: bool,
+    /// Ask providers that support explicit cache markers to cache the stable
+    /// prompt prefix. Providers with automatic caching ignore this flag.
+    #[serde(default)]
+    pub prompt_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +297,7 @@ pub enum SandboxMode {
     Process,
     Auto,
     Strict,
+    Docker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +344,8 @@ pub struct RunReport {
     pub usage: Usage,
     pub iterations: u32,
     pub tool_calls: u32,
+    #[serde(default)]
+    pub tool_names: Vec<String>,
     pub verification: Vec<VerificationResult>,
     pub context: ContextReport,
     pub started_at: DateTime<Utc>,

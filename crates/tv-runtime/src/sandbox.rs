@@ -27,6 +27,7 @@ pub struct SandboxPolicy {
     pub cpu_seconds: u64,
     pub max_processes: u32,
     pub allow_network: bool,
+    pub docker_image: Option<String>,
 }
 
 impl From<&SecurityConfig> for SandboxPolicy {
@@ -37,6 +38,7 @@ impl From<&SecurityConfig> for SandboxPolicy {
             cpu_seconds: config.sandbox_cpu_seconds,
             max_processes: config.sandbox_max_processes,
             allow_network: config.allow_network,
+            docker_image: config.sandbox_docker_image.clone(),
         }
     }
 }
@@ -61,6 +63,7 @@ pub async fn run(
     match backend {
         Backend::Off => run_command(program, args, cwd, timeout_seconds, None, false).await,
         Backend::Bwrap => run_bwrap(program, args, cwd, timeout_seconds, policy).await,
+        Backend::Docker => run_docker(program, args, cwd, timeout_seconds, policy).await,
         Backend::Process => {
             run_command(program, args, cwd, timeout_seconds, Some(policy), true).await
         }
@@ -73,12 +76,14 @@ enum Backend {
     Off,
     Process,
     Bwrap,
+    Docker,
 }
 
 fn choose_backend(mode: &SandboxMode) -> TvResult<Backend> {
     match mode {
         SandboxMode::Off => Ok(Backend::Off),
         SandboxMode::Process => Ok(Backend::Process),
+        SandboxMode::Docker => Ok(Backend::Docker),
         SandboxMode::Auto => {
             #[cfg(target_os = "linux")]
             {
@@ -217,6 +222,75 @@ async fn run_command(
         stdout: String::from_utf8_lossy(&output.stdout).to_string(),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         backend: backend.into(),
+    })
+}
+
+async fn run_docker(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_seconds: u64,
+    policy: &SandboxPolicy,
+) -> TvResult<SandboxOutput> {
+    let image = policy
+        .docker_image
+        .as_deref()
+        .filter(|image| !image.trim().is_empty())
+        .ok_or_else(|| {
+            TvError::Policy("docker sandbox requires security.sandbox_docker_image".into())
+        })?;
+    let docker = which::which("docker")
+        .map_err(|error| TvError::Policy(format!("docker sandbox unavailable: {error}")))?;
+    let source = cwd.to_string_lossy().to_string();
+    let volume = format!("{source}:/workspace");
+    let mut command = Command::new(docker);
+    command
+        .arg("run")
+        .arg("--rm")
+        .arg("--network")
+        .arg(if policy.allow_network {
+            "bridge"
+        } else {
+            "none"
+        })
+        .arg("--memory")
+        .arg(format!("{}m", policy.memory_mb))
+        .arg("--cpus")
+        .arg("1")
+        .arg("--pids-limit")
+        .arg(policy.max_processes.to_string())
+        .arg("--read-only")
+        .arg("--tmpfs")
+        .arg("/tmp:rw,noexec,nosuid")
+        .arg("--security-opt")
+        .arg("no-new-privileges")
+        .arg("--cap-drop")
+        .arg("ALL")
+        .arg("-v")
+        .arg(&volume)
+        .arg("-w")
+        .arg("/workspace")
+        .arg(image)
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    allowed_env(&mut command);
+    let output = tokio::time::timeout(
+        Duration::from_secs(timeout_seconds.max(1)),
+        command.output(),
+    )
+    .await
+    .map_err(|_| TvError::Tool(format!("docker sandbox timed out after {timeout_seconds}s")))?
+    .map_err(|error| TvError::Tool(format!("docker sandbox failed: {error}")))?;
+    Ok(SandboxOutput {
+        success: output.status.success(),
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        backend: "docker".into(),
     })
 }
 
@@ -405,6 +479,7 @@ mod tests {
             cpu_seconds: 30,
             max_processes: 16,
             allow_network: false,
+            docker_image: None,
         };
         #[cfg(windows)]
         let (program, args) = ("cmd", vec!["/C".to_string(), "echo sandboxed".to_string()]);
@@ -417,6 +492,23 @@ mod tests {
     }
 
     #[test]
+    fn docker_mode_requires_an_image_at_runtime() {
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Docker,
+            memory_mb: 1024,
+            cpu_seconds: 30,
+            max_processes: 16,
+            allow_network: false,
+            docker_image: None,
+        };
+        assert_eq!(choose_backend(&policy.mode).unwrap(), Backend::Docker);
+        assert!(matches!(
+            run_docker("true", &[], std::path::Path::new("."), 1, &policy),
+            _
+        ));
+    }
+
+    #[test]
     fn strict_is_explicit_about_platform_support() {
         let policy = SandboxPolicy {
             mode: SandboxMode::Strict,
@@ -424,6 +516,7 @@ mod tests {
             cpu_seconds: 30,
             max_processes: 16,
             allow_network: false,
+            docker_image: None,
         };
         let backend = choose_backend(&policy.mode);
         if cfg!(target_os = "linux") && which::which("bwrap").is_ok() {

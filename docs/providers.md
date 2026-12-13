@@ -5,7 +5,7 @@
 | Protocol | Used by | Chat | Tools | Model listing | Streaming |
 |---|---|---|---|---|---|
 | OpenAI-compatible | OpenAI and most presets | yes | yes | `GET /models`; `POST /embeddings` | SSE supported; CLI `--stream` |
-| Anthropic Messages | Anthropic | yes | yes | `GET /v1/models` | no |
+| Anthropic Messages | Anthropic | yes | yes | `GET /v1/models` | no; explicit prompt cache markers |
 | Ollama native | Ollama | yes | yes (model-dependent) | `GET /api/tags` | no |
 
 `ProviderCapabilities` is a starting capability profile. Model-level
@@ -122,6 +122,11 @@ roadmap items, not implemented features.
 ## Limitations
 
 - Streaming is OpenAI-compatible SSE; Anthropic/Ollama transports do not stream yet.
+- Prompt caching: Anthropic adds `cache_control: {"type":"ephemeral"}` to the
+  system block when `[context] prompt_cache = true`. OpenAI caching is
+  provider-automatic; other compatible endpoints may ignore the flag.
+- Anthropic does not provide embeddings; use an OpenAI-compatible or Ollama
+  embedding model.
 - Provider tokenizers are not used; token counts are conservative estimates.
 - Embeddings use each provider's endpoint: OpenAI-compatible `POST /embeddings`,
   Ollama `POST /api/embed`. Anthropic is not an embedding provider.

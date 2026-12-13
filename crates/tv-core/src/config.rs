@@ -227,6 +227,8 @@ pub struct ContextConfig {
     pub retrieve_on_demand: bool,
     pub max_history_messages: usize,
     pub memory_results: usize,
+    /// Opt in to provider-specific prompt-prefix caching markers.
+    pub prompt_cache: bool,
 }
 
 impl Default for ContextConfig {
@@ -240,6 +242,7 @@ impl Default for ContextConfig {
             retrieve_on_demand: true,
             max_history_messages: 30,
             memory_results: 5,
+            prompt_cache: false,
         }
     }
 }
@@ -291,6 +294,7 @@ pub struct SecurityConfig {
     pub sandbox_memory_mb: u64,
     pub sandbox_cpu_seconds: u64,
     pub sandbox_max_processes: u32,
+    pub sandbox_docker_image: Option<String>,
 }
 
 impl Default for SecurityConfig {
@@ -311,6 +315,7 @@ impl Default for SecurityConfig {
             sandbox_memory_mb: 2048,
             sandbox_cpu_seconds: 300,
             sandbox_max_processes: 64,
+            sandbox_docker_image: None,
         }
     }
 }
@@ -443,7 +448,20 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     pub url: Option<String>,
     pub headers: BTreeMap<String, String>,
+    pub oauth: Option<McpOAuthConfig>,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpOAuthConfig {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret_env: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
 }
 
 impl Default for McpServerConfig {
@@ -454,6 +472,7 @@ impl Default for McpServerConfig {
             args: Vec::new(),
             url: None,
             headers: BTreeMap::new(),
+            oauth: None,
             enabled: true,
         }
     }
@@ -582,6 +601,28 @@ impl Config {
             return Err(TvError::Config(
                 "security.sandbox_max_processes must be positive".into(),
             ));
+        }
+        if self.security.sandbox == crate::models::SandboxMode::Docker
+            && self
+                .security
+                .sandbox_docker_image
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            return Err(TvError::Config(
+                "sandbox = \"docker\" requires security.sandbox_docker_image".into(),
+            ));
+        }
+        for (name, server) in &self.mcp_servers {
+            if let Some(oauth) = &server.oauth {
+                if oauth.token_url.trim().is_empty() || oauth.client_id.trim().is_empty() {
+                    return Err(TvError::Config(format!(
+                        "MCP server `{name}` OAuth requires token_url and client_id"
+                    )));
+                }
+            }
         }
         Ok(())
     }

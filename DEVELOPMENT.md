@@ -34,8 +34,14 @@ success response.
 - SQLite memory/FTS5, runs, events, sessions.
 - Optional provider embeddings, local cosine vector search, semantic memory
   injection and `tv memory add/embed/search --semantic` (lexical fallback).
-- Best-effort OS sandbox: Windows Job Object, Unix rlimits/no-new-privileges,
-  Linux bubblewrap (`strict`/`auto`). `run_command` reports its backend.
+- OS sandbox: Windows Job Object, Unix rlimits/no-new-privileges, Linux
+  bubblewrap (`strict`/`auto`) and optional Docker (`docker`). `run_command`
+  and verification report their backend.
+- Real model/trajectory eval suites (`tv eval --suite`) with status, answer,
+  tool-name and verification assertions.
+- Anthropic prompt-cache markers (`prompt_cache`) and OpenAI automatic caching.
+- MCP HTTP OAuth client-credentials with token caching/expiry.
+- Remote skill registry JSON fetch, search/install and SHA-256 integrity pins.
 - Replay ingest with batching and local JSONL fallback.
 - CLI: init, doctor, status, providers, models, agents, run, plan, chat, skills,
   MCP, memory, replay, config, serve, completions, TUI.
@@ -48,7 +54,7 @@ success response.
 ```text
 cargo fmt --all --check          # clean
 cargo clippy --workspace --all-targets --all-features  # clean
-cargo test --workspace           # 50 tests passed
+cargo test --workspace           # 56 tests passed
 cargo build --release -p tv-cli  # success
 cargo run -p tv-core --example context_bench
 ```
@@ -61,15 +67,17 @@ token usage and verifies that the run/report/recording were persisted.
 
 ### Not implemented / honest gaps
 
-- Prompt caching, KV cache, speculative decoding, hardware profiling.
+- KV-cache control, speculative decoding, hardware profiling.
 - ANN/vector index and cross-provider embedding migration (linear scan is bounded).
-- Model-quality/trajectory eval; `tv eval` only checks offline harness invariants.
+- Larger model-quality dataset/regression gates; suites exist but no benchmark corpus.
 - Full live smoke of Vaulta search and TRICS impact/guard (the probe script
   checks capabilities/status; the workspace binaries are available).
-- MCP OAuth, resources/prompts/sampling, resumable HTTP sessions.
-- Container/AppContainer-grade isolation and network egress enforcement; the
-  process sandbox is best-effort, and `strict` bwrap is Linux-only.
-- Remote skill registry discovery beyond direct git URLs.
+- Interactive authorization-code MCP OAuth, resources/prompts/sampling,
+  resumable HTTP reconnects.
+- Docker backend was not live-tested here (no daemon); Windows Job Object
+  remains containment, not AppContainer/VM isolation. Network isolation is
+  bwrap/Docker only.
+- Cryptographic skill signatures; registry uses SHA-256 integrity pins.
 - VS Code extension is not marketplace-packaged; diagnostics require local TRICS.
 - Live adapter probe against the workspace Vaulta/TRICS binaries passed;
   `scripts/smoke-integrations.ps1` reproduces it. Replay collector was not
@@ -95,7 +103,7 @@ token usage and verifies that the run/report/recording were persisted.
 3. Extend `tv eval` into a trajectory/eval harness with optional live model runs.
 4. Add live Vaulta search/TRICS impact tests (probe already covers status).
 5. Add TRICS editor diagnostics to the VS Code extension.
-6. Add container/AppContainer-grade sandbox and network egress controls.
+6. Validate Docker sandbox on CI with a real daemon; add AppContainer hardening.
 7. Add retention/pruning for events and recordings.
 
 ## Commands

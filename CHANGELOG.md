@@ -15,4 +15,6 @@ Added after the initial slice: SSE streaming CLI, offline `tv eval`, live integr
 
 Added optional provider embeddings with local cosine memory retrieval and a best-effort OS sandbox (Windows Job Object, Unix rlimits, Linux bwrap).
 
-Known gaps: model-quality eval/benchmarks, prompt caching, OAuth MCP, container/AppContainer-grade sandbox and network egress enforcement.
+Added trajectory eval suites, Anthropic prompt-cache markers, MCP OAuth client-credentials, remote skill registry integrity pins, and an optional Docker sandbox backend.
+
+Known gaps: interactive OAuth authorization-code flow, ANN vector index, resumable MCP reconnects, and Docker-sandbox verification on this machine (no daemon).

@@ -18,7 +18,9 @@ not a prompt instruction.
 - **Approvals.** Writes and shell commands require approval by default. Plan,
   review and research modes are read-only. `--yes` is explicit approval; do not
   use it in untrusted repositories.
-- **MCP tools** are approval-gated and prefixed with their server.
+- **MCP tools** are approval-gated and prefixed with their server. HTTP MCP
+  servers can use OAuth client-credentials; the token is fetched server-side
+  and cached until expiry, and is never exposed to the model or browser.
 - **Ecosystem adapters** are read-only for Vaulta/TRICS. Docker is never
   mutated. The optional TechVerse engine is invoked as an external binary.
 - **OS process containment.** Commands run in a best-effort sandbox by default:
@@ -28,6 +30,9 @@ not a prompt instruction.
     root, writable workspace, PID/network isolation; otherwise `RLIMIT_AS`,
     `RLIMIT_CPU` and no-new-privileges.
   - Other Unix: `RLIMIT_AS`/`RLIMIT_CPU`.
+  - Docker: `--network none` (unless explicitly allowed), memory/CPU/pid
+    limits, read-only root, tmpfs, no-new-privileges and all capabilities
+    dropped. The configured image must contain the tools being run.
   The backend is recorded in the tool result. `strict` fails explicitly when
   bubblewrap is unavailable.
 - **Local API** binds loopback. `tv serve` denies writes unless `--allow-writes`

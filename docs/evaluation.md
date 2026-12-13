@@ -22,7 +22,22 @@ tv eval
 tv eval --json
 ```
 
-## What is not measured
+## Trajectory suites
+
+`tv eval --suite evals/example.json` runs real agent executions against the
+configured provider. Each case can assert:
+
+- `status`;
+- `answer_contains`;
+- `min_tool_calls` and `tool_names`;
+- `require_verification_success`;
+- workspace, profile, mode and verification commands.
+
+The result is `{passed,total,ok,cases}` with `--json`; any failure returns
+nonzero. This is a real model/trajectory evaluation, not a hardcoded score.
+See [evals/README.md](../evals/README.md).
+
+## What is still not measured
 
 - Model answer quality, task success rate, or trajectory efficiency.
 - Tool-call correctness against a hidden grader.

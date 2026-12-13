@@ -86,7 +86,8 @@ return their own defaults.
 - Agent loop: context -> model -> tool calls -> tool results -> model, bounded
   by iterations, tool calls, tokens and cost. Providers with SSE stream content
   through an optional sink while still returning a complete assistant message.
-- `tv eval` runs offline invariant checks; it is not a model-quality benchmark.
+- `tv eval` runs offline invariant checks by default; `tv eval --suite` runs
+  real model trajectories with scored expectations.
 - Context normalization prevents orphan tool results and incomplete assistant
   tool-call groups from reaching a provider.
 - Tools: filesystem, search, git, sandboxed process execution, skills,
@@ -172,8 +173,8 @@ verified; the router exposes this limitation instead of hiding it.
 - Command allow/deny lists and risk classification.
 - Approval callback for writes and commands.
 - MCP tools are approval-gated.
-- `run_command` uses the sandbox backend (Windows Job Object / Unix rlimits /
-  Linux bwrap) and reports it in the tool result.
+- `run_command` and verification use the sandbox backend (Windows Job Object /
+  Unix rlimits / Linux bwrap / optional Docker) and report it in the result.
 - Read-only ecosystem adapters.
 - Server binds loopback by default; writes require an explicit flag.
 - Event redaction before persistence/Replay.

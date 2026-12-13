@@ -78,6 +78,9 @@ pub enum Command {
         /// Execute each adapter's read-only capability/health command.
         #[arg(long)]
         probe: bool,
+        /// Also run a Vaulta search and a TRICS impact query.
+        #[arg(long)]
+        query: Option<String>,
     },
     /// Inspect Replay recordings.
     Replay {
@@ -89,8 +92,12 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Run offline harness invariant checks (not a model-quality benchmark).
-    Eval,
+    /// Run offline invariant checks, or a real model/trajectory suite.
+    Eval {
+        /// JSON suite of cases. Omit for offline harness invariants.
+        #[arg(long)]
+        suite: Option<PathBuf>,
+    },
     /// Start the local API used by editor integrations.
     Serve {
         /// Permit workspace writes and shell tools through the API.
@@ -235,6 +242,15 @@ pub enum SkillCommand {
         /// Git branch or tag (default: main).
         #[arg(long, default_value = "main")]
         reference: String,
+        /// HTTP(S) JSON registry index.
+        #[arg(long)]
+        registry: Option<String>,
+        /// Registry skill name (required with --registry).
+        #[arg(long)]
+        name: Option<String>,
+        /// Expected SHA-256 of the installed SKILL.md.
+        #[arg(long)]
+        sha256: Option<String>,
     },
     Remove {
         name: String,
@@ -245,6 +261,9 @@ pub enum SkillCommand {
     /// Search installed skills by name, description or body.
     Search {
         query: String,
+        /// Search a remote JSON registry instead of installed skills.
+        #[arg(long)]
+        registry: Option<String>,
     },
     /// Update a git-installed skill from its recorded source.
     Update {
@@ -267,6 +286,14 @@ pub enum McpCommand {
         args: Vec<String>,
         #[arg(long)]
         url: Option<String>,
+        #[arg(long)]
+        oauth_token_url: Option<String>,
+        #[arg(long)]
+        oauth_client_id: Option<String>,
+        #[arg(long)]
+        oauth_client_secret_env: Option<String>,
+        #[arg(long = "oauth-scope")]
+        oauth_scopes: Vec<String>,
     },
     Remove {
         name: String,

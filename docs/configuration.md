@@ -109,6 +109,7 @@ progressive_context = true
 retrieve_on_demand = true
 max_history_messages = 30
 memory_results = 5
+prompt_cache = false
 
 [execution]
 max_iterations = 12
@@ -130,6 +131,8 @@ sandbox = "auto"             # off | process | auto | strict
 sandbox_memory_mb = 2048
 sandbox_cpu_seconds = 300
 sandbox_max_processes = 64
+# Required when sandbox = "docker"; must contain the command tools you use.
+sandbox_docker_image = "rust:1.85-bookworm"
 
 [memory]
 enabled = true
@@ -172,6 +175,13 @@ transport = "http"
 url = "http://127.0.0.1:9001/mcp"
 enabled = false
 headers = {}
+
+[mcp_servers.remote.oauth]
+token_url = "https://issuer.example/oauth/token"
+client_id = "techverse-agent"
+client_secret_env = "MCP_OAUTH_CLIENT_SECRET"
+scopes = ["mcp.tools"]
+audience = "https://mcp.example"
 
 [server]
 bind = "127.0.0.1"

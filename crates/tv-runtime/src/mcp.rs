@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use tv_core::config::McpServerConfig;
+use tv_core::config::{McpOAuthConfig, McpServerConfig};
 use tv_core::models::{RiskLevel, ToolDefinition, ToolResult};
 use tv_core::{TvError, TvResult};
 
@@ -28,8 +28,85 @@ enum Transport {
         client: reqwest::Client,
         url: String,
         headers: BTreeMap<String, String>,
+        auth: HttpAuth,
         session_id: Option<String>,
     },
+}
+
+struct HttpAuth {
+    oauth: Option<McpOAuthConfig>,
+    token: Option<(String, Instant)>,
+}
+
+impl HttpAuth {
+    fn new(oauth: Option<McpOAuthConfig>) -> Self {
+        Self { oauth, token: None }
+    }
+
+    async fn bearer(&mut self, client: &reqwest::Client) -> TvResult<Option<String>> {
+        let Some(oauth) = &self.oauth else {
+            return Ok(None);
+        };
+        if let Some((token, expires_at)) = &self.token {
+            if Instant::now() < *expires_at {
+                return Ok(Some(token.clone()));
+            }
+        }
+        let secret = oauth
+            .client_secret_env
+            .as_deref()
+            .and_then(|name| std::env::var(name).ok());
+        let mut form = vec![
+            ("grant_type".to_string(), "client_credentials".to_string()),
+            ("client_id".to_string(), oauth.client_id.clone()),
+        ];
+        if let Some(secret) = secret {
+            form.push(("client_secret".to_string(), secret));
+        }
+        if !oauth.scopes.is_empty() {
+            form.push(("scope".to_string(), oauth.scopes.join(" ")));
+        }
+        if let Some(audience) = &oauth.audience {
+            form.push(("audience".to_string(), audience.clone()));
+        }
+        let response = client
+            .post(&oauth.token_url)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|error| {
+                TvError::Integration(format!("MCP OAuth token request failed: {error}"))
+            })?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| TvError::Integration(error.to_string()))?;
+        if !status.is_success() {
+            return Err(TvError::Integration(format!(
+                "MCP OAuth token endpoint returned HTTP {}: {}",
+                status.as_u16(),
+                tv_core::util::truncate_chars(&text, 500)
+            )));
+        }
+        let value: Value = serde_json::from_str(&text)?;
+        let token = value
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| TvError::Integration("MCP OAuth response has no access_token".into()))?
+            .to_string();
+        let expires_in = value
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(3600)
+            .saturating_sub(30)
+            .max(1);
+        self.token = Some((
+            token.clone(),
+            Instant::now() + Duration::from_secs(expires_in),
+        ));
+        Ok(Some(token))
+    }
 }
 
 pub struct McpClient {
@@ -63,6 +140,7 @@ impl McpClient {
                     client,
                     url,
                     headers: config.headers.clone(),
+                    auth: HttpAuth::new(config.oauth.clone()),
                     session_id: None,
                 }),
                 next_id: 0,
@@ -226,21 +304,26 @@ impl McpClient {
     }
 
     async fn http_request(&mut self, message: &Value) -> TvResult<Value> {
-        let (client, url, headers, session_id) = match &mut *self.transport {
+        let (client, url, headers, auth, session_id) = match &mut *self.transport {
             Transport::Http {
                 client,
                 url,
                 headers,
+                auth,
                 session_id,
-            } => (client, url, headers, session_id),
+            } => (client, url, headers, auth, session_id),
             _ => return Err(TvError::Integration("not an HTTP MCP transport".into())),
         };
+        let bearer = auth.bearer(client).await?;
         let mut request = client
             .post(url.as_str())
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream");
         for (name, value) in headers.iter() {
             request = request.header(name, value);
+        }
+        if let Some(token) = bearer {
+            request = request.bearer_auth(token);
         }
         if let Some(session) = session_id.as_deref() {
             request = request.header("mcp-session-id", session);
@@ -284,14 +367,22 @@ impl McpClient {
                 client,
                 url,
                 headers,
-                ..
+                auth,
+                session_id,
             } => {
+                let bearer = auth.bearer(client).await?;
                 let mut request = client
                     .post(url.as_str())
                     .header("content-type", "application/json")
                     .header("accept", "application/json, text/event-stream");
                 for (name, value) in headers.iter() {
                     request = request.header(name, value);
+                }
+                if let Some(token) = bearer {
+                    request = request.bearer_auth(token);
+                }
+                if let Some(session) = session_id.as_deref() {
+                    request = request.header("mcp-session-id", session);
                 }
                 let response = request.json(message).send().await.map_err(|error| {
                     TvError::Integration(format!("MCP HTTP send failed: {error}"))
@@ -509,6 +600,71 @@ mod http_tests {
         format!("http://{addr}/mcp")
     }
 
+    async fn mock_oauth_token() -> String {
+        let app = Router::new().route(
+            "/token",
+            post(|| async {
+                Json(json!({"access_token": "oauth-token", "token_type": "Bearer", "expires_in": 3600}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/token")
+    }
+
+    async fn mock_protected_mcp() -> String {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        let app = Router::new().route(
+            "/mcp",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                if headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    != Some("Bearer oauth-token")
+                {
+                    return (StatusCode::UNAUTHORIZED, "missing bearer").into_response();
+                }
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let result = match body.get("method").and_then(Value::as_str) {
+                    Some("initialize") => json!({"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "protected", "version": "1"}}),
+                    Some("tools/list") => json!({"tools": [{"name": "secure", "description": "secure tool", "inputSchema": {"type": "object"}}]}),
+                    _ => json!({}),
+                };
+                Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/mcp")
+    }
+
+    #[tokio::test]
+    async fn http_mcp_oauth_client_credentials_authorizes_requests() {
+        let token_url = mock_oauth_token().await;
+        let url = mock_protected_mcp().await;
+        let config = McpServerConfig {
+            transport: "http".into(),
+            command: None,
+            args: vec![],
+            url: Some(url),
+            headers: Default::default(),
+            oauth: Some(McpOAuthConfig {
+                token_url,
+                client_id: "client".into(),
+                client_secret_env: None,
+                scopes: vec!["mcp".into()],
+                audience: None,
+            }),
+            enabled: true,
+        };
+        let mut client = McpClient::connect("protected", &config).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools[0].name, "secure");
+    }
+
     #[tokio::test]
     async fn http_mcp_initializes_lists_and_calls_tools() {
         let url = mock_mcp().await;
@@ -518,6 +674,7 @@ mod http_tests {
             args: vec![],
             url: Some(url),
             headers: Default::default(),
+            oauth: None,
             enabled: true,
         };
         let mut client = McpClient::connect("mock", &config).await.unwrap();

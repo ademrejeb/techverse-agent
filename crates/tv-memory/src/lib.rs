@@ -578,6 +578,7 @@ mod tests {
             usage: Usage::default(),
             iterations: 1,
             tool_calls: 0,
+            tool_names: vec![],
             verification: vec![],
             context: ContextReport::default(),
             started_at: Utc::now(),

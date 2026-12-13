@@ -89,6 +89,8 @@ tv skill update rust-verification
 tv skill remove rust-verification
 tv skill inspect rust-verification
 tv skill search verification
+tv skill search verification --registry https://example/skills.json
+tv skill install --registry https://example/skills.json --name rust-verification --sha256 <hex>
 tv skill validate ./path/SKILL.md
 ```
 
@@ -102,7 +104,9 @@ implemented.
 ```bash
 tv mcp list
 tv mcp add filesystem --command npx --arg -y --arg @modelcontextprotocol/server-filesystem --arg .
-tv mcp add remote --url http://127.0.0.1:9001/mcp
+tv mcp add remote --url http://127.0.0.1:9001/mcp \
+  --oauth-token-url https://issuer/token --oauth-client-id client \
+  --oauth-client-secret-env MCP_OAUTH_SECRET --oauth-scope mcp.tools
 tv mcp test filesystem
 tv mcp inspect filesystem
 tv mcp remove filesystem
@@ -147,6 +151,7 @@ recordings written by `tv`.
 ```bash
 tv eval                       # offline harness invariant checks
 tv eval --json                # machine-readable checks
+tv eval --suite evals/example.json   # real model/trajectory scoring
 tv integrations               # adapter availability
 tv integrations --probe       # execute read-only capability/status probes
 ```
@@ -156,7 +161,9 @@ Replay health. It returns nonzero if an enabled integration fails.
 
 `tv eval` is not a model-quality benchmark. It checks config, storage, context
 task preservation, path policy, redaction, tool registry and skill loading.
-Sandboxing is configured under `[security]` (`sandbox = "auto"` by default).
+Sandboxing is configured under `[security]` (`sandbox = "auto"` by default;
+`docker` requires `sandbox_docker_image`). `--suite` runs real model trajectories
+and scores status, answer substrings, tool-call count/names and verification.
 
 ## Configuration
 

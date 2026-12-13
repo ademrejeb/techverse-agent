@@ -77,6 +77,7 @@ mod tests {
                 max_tokens: Some(100),
                 response_format: None,
                 stream: false,
+                prompt_cache: false,
             })
             .await
             .unwrap();
@@ -167,6 +168,7 @@ mod stream_tests {
             max_tokens: None,
             response_format: None,
             stream: true,
+            prompt_cache: false,
         };
         provider.stream_chat(request, sender).await.unwrap();
         let mut text = String::new();

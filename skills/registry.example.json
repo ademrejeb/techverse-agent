@@ -1,0 +1,11 @@
+{
+  "skills": [
+    {
+      "name": "rust-verification",
+      "description": "Verify Rust changes with focused tests, formatting and clippy.",
+      "git": "https://github.com/ademrejeb/techverse-agent",
+      "reference": "main",
+      "sha256": null
+    }
+  ]
+}
