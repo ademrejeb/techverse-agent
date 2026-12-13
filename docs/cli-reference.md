@@ -13,7 +13,9 @@ tv tui
 ```
 
 `tv` with no subcommand opens the TUI when attached to a terminal; otherwise it
-prints a status dashboard. `tv tui` is explicit. The TUI is read-only.
+prints a status summary. `tv tui` is explicit. The TUI is an interactive,
+streaming agent chat with explicit tool approvals and `/help`, `/status`,
+`/models`, `/clear`, `/new` and `/quit` commands.
 
 ## Providers
 

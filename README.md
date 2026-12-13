@@ -54,7 +54,7 @@ runtime as the product:
 | TechVerse `tech-debt` adapter | Implemented, optional | JSON contract parsing test |
 | CLI (`init`, `doctor`, `run`, `plan`, `chat`, providers, models, skills, MCP, memory, replay, config, serve) | Implemented | CLI offline smoke test |
 | Local HTTP API for editors | Implemented | server health test |
-| Read-only Ratatui dashboard | Implemented | `cargo check`; terminal UI not automated |
+| Interactive Ratatui agent TUI | Implemented | streaming chat, tool approvals, slash commands; live task verified through a PTY |
 | VS Code thin client + TRICS diagnostics/impact | Implemented (plain JS) | static extension; diagnostics map TRICS editor protocol |
 | Prompt caching and MCP OAuth | Implemented where the provider/server supports it | Anthropic cache markers, OpenAI automatic, OAuth client-credentials + reconnect |
 
@@ -223,12 +223,20 @@ tv agent list
 tv agent inspect security
 ```
 
-### Dashboard
+### Interactive terminal
 
 ```bash
-tv tui      # read-only Ratatui dashboard
+tv tui      # explicit chat TUI
 tv          # opens the TUI in an interactive terminal, otherwise prints status
 ```
+
+The TUI is a streaming agent session, not a dashboard. Type a task and press
+Enter; assistant deltas appear live, tool calls are shown, and write/shell/MCP
+actions open an approval modal. Slash commands: `/help`, `/status`, `/models`,
+`/clear`, `/new`, `/quit`. Keys: Enter send, Ctrl+C quit, Esc cancel a running
+task or clear input, PgUp/PgDn scroll. Each task resumes the session id returned
+by the runtime, so follow-up messages keep context. Approvals are explicit: the
+modal shows the tool, risk level, command or path, and `y`/`n` decides.
 
 ## Providers and routing
 

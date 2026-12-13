@@ -10,7 +10,7 @@ HTTP API and editor clients are thin interfaces over the same runtime.
 flowchart TB
   subgraph Interfaces
     CLI[tv CLI]
-    TUI[Ratatui dashboard]
+    TUI[Ratatui interactive agent]
     HTTP[Local HTTP API]
     VSC[VS Code extension]
   end
@@ -120,9 +120,11 @@ Optional token auth is read from the configured environment variable.
 ### `tv-cli`
 
 Clap command surface, interactive approval, streaming output, TUI, setup,
-offline eval and diagnostics. The TUI is read-only: overview, runs, models and
-integration status. It does not execute actions. The suite launcher proxies a
-small `/agent` console to the local API; it does not own agent logic.
+offline eval and diagnostics. The TUI runs the same `AgentRuntime` as `tv run`
+and `tv chat`: streaming assistant deltas, tool calls, explicit approval modals,
+session continuation and `/help`, `/status`, `/models`, `/clear`, `/new` and
+`/quit`. The suite launcher proxies a small `/agent` console to the local API; it
+does not own agent logic.
 
 ## Run state machine
 

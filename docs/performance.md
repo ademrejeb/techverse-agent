@@ -38,8 +38,8 @@ tokenizer.
 ## What is not measured
 
 - Model latency, throughput or quality. No LLM API benchmark was run.
-- TUI startup. The dashboard render is covered by a `TestBackend` test, not a
-  timed terminal session.
+- TUI startup. The interactive TUI was smoke-tested through a PTY and with a
+  live task, but startup time is not benchmarked.
 - Full repository indexing; that belongs to TRICS and is measured there.
 - Memory retrieval at 10k+ records. The schema has indexes/FTS5; semantic
   retrieval is a bounded local cosine scan, not an ANN benchmark.

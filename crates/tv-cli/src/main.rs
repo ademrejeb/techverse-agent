@@ -63,7 +63,7 @@ async fn execute(cli: Cli) -> TvResult<i32> {
         None => {
             let config = load_merged(&config_path, &cwd)?;
             if !json && std::io::stdout().is_terminal() {
-                tui::run(config, paths)?;
+                tui::run(config, paths, cwd.clone()).await?;
             } else {
                 print_dashboard(&config, &paths, json)?;
             }
@@ -142,7 +142,7 @@ async fn execute(cli: Cli) -> TvResult<i32> {
         }
         Some(Command::Tui) => {
             let config = load_merged(&config_path, &cwd)?;
-            tui::run(config, paths)?;
+            tui::run(config, paths, cwd.clone()).await?;
             Ok(0)
         }
         Some(Command::Completions { shell }) => {
