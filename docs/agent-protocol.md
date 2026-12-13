@@ -5,7 +5,7 @@ the Rust runtime remains the source of truth.
 
 ## Authentication
 
-If `TV_SERVER_TOKEN` is set, send one of:
+Set `TV_SERVER_TOKEN` before starting the server. Every `/v1` request must send one of the following; requests without a configured token are refused:
 
 ```http
 Authorization: Bearer <token>
