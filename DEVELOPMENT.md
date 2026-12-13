@@ -41,7 +41,13 @@ success response.
   tool-name and verification assertions.
 - Anthropic prompt-cache markers (`prompt_cache`) and OpenAI automatic caching.
 - MCP HTTP OAuth client-credentials with token caching/expiry.
-- Remote skill registry JSON fetch, search/install and SHA-256 integrity pins.
+- Remote skill registry JSON fetch, search/install, SHA-256 integrity pins and
+  optional Ed25519 signatures.
+- Local IVF ANN index for semantic memory.
+- Hardware-aware `tv local detect/plan/serve` with llama.cpp/vLLM KV-cache,
+  flash-attention, GPU-layer and speculative-decoding flags.
+- Live Docker sandbox, TRICS Docker Lens, Vaulta search/TRICS impact, local
+  Ollama model run and VSIX packaging.
 - Replay ingest with batching and local JSONL fallback.
 - CLI: init, doctor, status, providers, models, agents, run, plan, chat, skills,
   MCP, memory, replay, config, serve, completions, TUI.
@@ -54,7 +60,7 @@ success response.
 ```text
 cargo fmt --all --check          # clean
 cargo clippy --workspace --all-targets --all-features  # clean
-cargo test --workspace           # 56 tests passed
+cargo test --workspace           # 61 tests passed
 cargo build --release -p tv-cli  # success
 cargo run -p tv-core --example context_bench
 ```
@@ -67,18 +73,19 @@ token usage and verifies that the run/report/recording were persisted.
 
 ### Not implemented / honest gaps
 
-- KV-cache control, speculative decoding, hardware profiling.
-- ANN/vector index (linear scan is bounded; provider/model migration via
-  `memory embed --provider --model` is implemented).
+- Actual local-engine benchmark results; flags/plans are implemented but no
+  llama.cpp/vLLM model was launched in this environment.
+- ANN quality/recall benchmarking against a larger labelled set.
 - Larger model-quality dataset/regression gates; suites exist but no benchmark corpus.
 - Full live smoke of Vaulta search and TRICS impact/guard (the probe script
   checks capabilities/status; the workspace binaries are available).
-- Interactive authorization-code MCP OAuth, resources/prompts/sampling,
-  resumable HTTP reconnects.
-- Docker backend was not live-tested here (no daemon); Windows Job Object
-  remains containment, not AppContainer/VM isolation. Network isolation is
+- Interactive authorization-code MCP OAuth and resources/prompts/sampling.
+  OAuth client-credentials and HTTP reconnect retry are implemented.
+- Windows Job Object remains containment, not AppContainer/VM isolation;
+  Docker sandbox/Lens were live-tested but require a running daemon. Network isolation is
   bwrap/Docker only.
-- Cryptographic skill signatures; registry uses SHA-256 integrity pins.
+- Detached signatures use a registry/pinned Ed25519 key; key distribution and
+  marketplace policy are not provided.
 - VS Code extension is not marketplace-packaged; diagnostics require local TRICS.
 - Live adapter probe against the workspace Vaulta/TRICS binaries passed;
   `scripts/smoke-integrations.ps1` reproduces it. Replay collector was not

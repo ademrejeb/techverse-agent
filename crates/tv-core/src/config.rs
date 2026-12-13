@@ -22,6 +22,7 @@ pub struct Config {
     pub memory: MemoryConfig,
     pub integrations: IntegrationsConfig,
     pub server: ServerConfig,
+    pub local: LocalConfig,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
@@ -62,6 +63,7 @@ impl Default for Config {
             memory: MemoryConfig::default(),
             integrations: IntegrationsConfig::default(),
             server: ServerConfig::default(),
+            local: LocalConfig::default(),
             mcp_servers: BTreeMap::new(),
         }
     }
@@ -332,6 +334,10 @@ pub struct MemoryConfig {
     pub embedding_model: Option<String>,
     /// Minimum cosine similarity for semantic memory hits.
     pub embedding_min_score: f32,
+    /// IVF centroid budget for the local ANN index.
+    pub ann_clusters: usize,
+    /// Centroids probed per semantic query.
+    pub ann_probe: usize,
 }
 
 impl Default for MemoryConfig {
@@ -343,6 +349,8 @@ impl Default for MemoryConfig {
             embedding_provider: None,
             embedding_model: None,
             embedding_min_score: 0.25,
+            ann_clusters: 32,
+            ann_probe: 4,
         }
     }
 }
@@ -436,6 +444,43 @@ impl Default for ServerConfig {
             bind: "127.0.0.1".into(),
             port: 8787,
             token_env: Some("TV_SERVER_TOKEN".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalConfig {
+    /// `llama.cpp` or `vllm`.
+    pub engine: String,
+    pub binary: String,
+    pub model: String,
+    pub draft_model: Option<String>,
+    pub host: String,
+    pub port: u16,
+    pub context: u32,
+    pub gpu_layers: u32,
+    /// llama.cpp KV cache type: f16, q8_0, q4_0.
+    pub kv_cache: String,
+    pub flash_attention: bool,
+    /// Draft tokens for speculative decoding; zero disables it.
+    pub speculative_tokens: u32,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self {
+            engine: "llama.cpp".into(),
+            binary: "llama-server".into(),
+            model: String::new(),
+            draft_model: None,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            context: 8192,
+            gpu_layers: 999,
+            kv_cache: "f16".into(),
+            flash_attention: true,
+            speculative_tokens: 0,
         }
     }
 }
@@ -587,6 +632,11 @@ impl Config {
                 "memory.embedding_min_score must be between 0 and 1".into(),
             ));
         }
+        if self.memory.ann_clusters == 0 || self.memory.ann_probe == 0 {
+            return Err(TvError::Config(
+                "memory.ann_clusters and memory.ann_probe must be positive".into(),
+            ));
+        }
         if self.security.sandbox_memory_mb == 0 {
             return Err(TvError::Config(
                 "security.sandbox_memory_mb must be positive".into(),
@@ -613,6 +663,16 @@ impl Config {
         {
             return Err(TvError::Config(
                 "sandbox = \"docker\" requires security.sandbox_docker_image".into(),
+            ));
+        }
+        if self.local.engine != "llama.cpp" && self.local.engine != "vllm" {
+            return Err(TvError::Config(
+                "local.engine must be `llama.cpp` or `vllm`".into(),
+            ));
+        }
+        if self.local.port == 0 || self.local.context == 0 {
+            return Err(TvError::Config(
+                "local.port and local.context must be positive".into(),
             ));
         }
         for (name, server) in &self.mcp_servers {

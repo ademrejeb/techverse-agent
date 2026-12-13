@@ -73,6 +73,11 @@ pub enum Command {
         #[command(subcommand)]
         command: MemoryCommand,
     },
+    /// Hardware-aware local inference planning and launch.
+    Local {
+        #[command(subcommand)]
+        command: LocalCommand,
+    },
     /// Inspect and optionally probe ecosystem integrations.
     Integrations {
         /// Execute each adapter's read-only capability/health command.
@@ -251,6 +256,9 @@ pub enum SkillCommand {
         /// Expected SHA-256 of the installed SKILL.md.
         #[arg(long)]
         sha256: Option<String>,
+        /// Pinned base64 Ed25519 public key for a signed registry.
+        #[arg(long)]
+        public_key: Option<String>,
     },
     Remove {
         name: String,
@@ -304,6 +312,19 @@ pub enum McpCommand {
     /// Show configuration and discovered tools for one server.
     Inspect {
         name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LocalCommand {
+    /// Detect RAM/GPU and suggest a model class.
+    Detect,
+    /// Print the llama.cpp/vLLM launch command.
+    Plan,
+    /// Start the configured local server in the foreground.
+    Serve {
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 

@@ -142,6 +142,8 @@ retrieve_limit = 5
 embedding_provider = "ollama"
 embedding_model = "nomic-embed-text"
 embedding_min_score = 0.25
+ann_clusters = 32
+ann_probe = 4
 
 [integrations.vaulta]
 enabled = true
@@ -182,6 +184,19 @@ client_id = "techverse-agent"
 client_secret_env = "MCP_OAUTH_CLIENT_SECRET"
 scopes = ["mcp.tools"]
 audience = "https://mcp.example"
+
+[local]
+engine = "llama.cpp"          # llama.cpp | vllm
+binary = "llama-server"
+model = "/models/qwen2.5-coder-7b-q4.gguf"
+draft_model = ""              # optional speculative draft model
+host = "127.0.0.1"
+port = 8080
+context = 8192
+gpu_layers = 999
+kv_cache = "q8_0"             # f16 | q8_0 | q4_0
+flash_attention = true
+speculative_tokens = 0
 
 [server]
 bind = "127.0.0.1"

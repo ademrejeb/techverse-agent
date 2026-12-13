@@ -31,15 +31,63 @@ pub struct RegistryEntry {
     pub git: String,
     #[serde(default)]
     pub reference: String,
-    /// SHA-256 of the installed SKILL.md, not a cryptographic signature.
+    /// SHA-256 of the installed SKILL.md.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Base64 Ed25519 signature over `name + "\n" + sha256 + "\n"`.
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkillRegistryIndex {
     #[serde(default)]
     pub skills: Vec<RegistryEntry>,
+    /// Base64 Ed25519 public key. Pin it out-of-band for authenticity.
+    #[serde(default)]
+    pub public_key: Option<String>,
+}
+
+impl SkillRegistryIndex {
+    pub fn verify_entry(
+        &self,
+        entry: &RegistryEntry,
+        sha256: &str,
+        public_key_override: Option<&str>,
+    ) -> TvResult<()> {
+        let public_key = public_key_override
+            .or(self.public_key.as_deref())
+            .or(entry.signature.as_ref().map(|_| ""))
+            .filter(|key| !key.is_empty());
+        let Some(public_key) = public_key else {
+            if entry.signature.is_some() {
+                return Err(TvError::Config(
+                    "registry entry has a signature but no public key; pass --public-key".into(),
+                ));
+            }
+            return Ok(());
+        };
+        let signature = entry.signature.as_deref().ok_or_else(|| {
+            TvError::Config("registry public key is configured but entry has no signature".into())
+        })?;
+        use base64::Engine;
+        let key_bytes = base64::engine::general_purpose::STANDARD
+            .decode(public_key)
+            .map_err(|error| TvError::Config(format!("invalid skill public key: {error}")))?;
+        let signature_bytes = base64::engine::general_purpose::STANDARD
+            .decode(signature)
+            .map_err(|error| TvError::Config(format!("invalid skill signature: {error}")))?;
+        let key_array: [u8; 32] = key_bytes
+            .try_into()
+            .map_err(|_| TvError::Config("skill public key must be 32 bytes".into()))?;
+        let signature = ed25519_dalek::Signature::from_slice(&signature_bytes)
+            .map_err(|error| TvError::Config(format!("invalid skill signature: {error}")))?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&key_array)
+            .map_err(|error| TvError::Config(format!("invalid skill public key: {error}")))?;
+        let payload = format!("{}\n{}\n", entry.name, sha256);
+        key.verify_strict(payload.as_bytes(), &signature)
+            .map_err(|_| TvError::Config("skill signature verification failed".into()))
+    }
 }
 
 pub async fn fetch_registry(url: &str) -> TvResult<SkillRegistryIndex> {
@@ -484,6 +532,36 @@ mod tests {
             .update_git("git-skill", &temp.path().join("installed"))
             .unwrap();
         assert_eq!(updated.name, "git-skill");
+    }
+
+    #[test]
+    fn registry_signature_verifies_pinned_payload() {
+        use base64::Engine;
+        use ed25519_dalek::Signer;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public = signing.verifying_key();
+        let entry = RegistryEntry {
+            name: "signed".into(),
+            description: "signed skill".into(),
+            git: "https://example.invalid/signed".into(),
+            reference: "main".into(),
+            sha256: Some("abc".into()),
+            signature: None,
+        };
+        let payload = "signed\nabc\n";
+        let signature = signing.sign(payload.as_bytes());
+        let entry = RegistryEntry {
+            signature: Some(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())),
+            ..entry
+        };
+        let index = SkillRegistryIndex {
+            skills: vec![entry.clone()],
+            public_key: Some(base64::engine::general_purpose::STANDARD.encode(public.as_bytes())),
+        };
+        index.verify_entry(&entry, "abc", None).unwrap();
+        let mut tampered = entry;
+        tampered.name = "evil".into();
+        assert!(index.verify_entry(&tampered, "abc", None).is_err());
     }
 
     #[tokio::test]

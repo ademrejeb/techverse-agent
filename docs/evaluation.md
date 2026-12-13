@@ -37,6 +37,13 @@ The result is `{passed,total,ok,cases}` with `--json`; any failure returns
 nonzero. This is a real model/trajectory evaluation, not a hardcoded score.
 See [evals/README.md](../evals/README.md).
 
+## Local inference evaluation
+
+`tv local detect` measures RAM/VRAM and recommends a model class. It does not
+claim a speed or token/sec benchmark; run the local engine and measure it.
+`tv local plan` exposes KV-cache, flash-attention, GPU-layer and speculative
+decoding flags without pretending every engine supports every flag.
+
 ## What is still not measured
 
 - Model answer quality, task success rate, or trajectory efficiency.

@@ -5,8 +5,13 @@
   "version": "0.1.0",
   "publisher": "techverse",
   "license": "MIT",
-  "engines": { "vscode": "^1.85.0" },
-  "categories": ["Other", "Machine Learning"],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Machine Learning"
+  ],
   "activationEvents": [
     "onCommand:tv.runTask",
     "onCommand:tv.planTask",
@@ -21,15 +26,42 @@
   "main": "./extension.js",
   "contributes": {
     "commands": [
-      { "command": "tv.runTask", "title": "TV: Run Agent Task" },
-      { "command": "tv.planTask", "title": "TV: Plan Task (Read-only)" },
-      { "command": "tv.showStatus", "title": "TV: Show Agent Status" },
-      { "command": "tv.doctor", "title": "TV: Doctor" },
-      { "command": "tv.showModels", "title": "TV: Show Models" },
-      { "command": "tv.openConfig", "title": "TV: Show Configuration" },
-      { "command": "tv.refreshDiagnostics", "title": "TV: Refresh TRICS Diagnostics" },
-      { "command": "tv.showImpact", "title": "TV: Show Change Impact for Active File" },
-      { "command": "tv.startServer", "title": "TV: Start Local API Server" }
+      {
+        "command": "tv.runTask",
+        "title": "TV: Run Agent Task"
+      },
+      {
+        "command": "tv.planTask",
+        "title": "TV: Plan Task (Read-only)"
+      },
+      {
+        "command": "tv.showStatus",
+        "title": "TV: Show Agent Status"
+      },
+      {
+        "command": "tv.doctor",
+        "title": "TV: Doctor"
+      },
+      {
+        "command": "tv.showModels",
+        "title": "TV: Show Models"
+      },
+      {
+        "command": "tv.openConfig",
+        "title": "TV: Show Configuration"
+      },
+      {
+        "command": "tv.refreshDiagnostics",
+        "title": "TV: Refresh TRICS Diagnostics"
+      },
+      {
+        "command": "tv.showImpact",
+        "title": "TV: Show Change Impact for Active File"
+      },
+      {
+        "command": "tv.startServer",
+        "title": "TV: Start Local API Server"
+      }
     ],
     "configuration": {
       "title": "TechVerse Agent",
@@ -56,5 +88,9 @@
         }
       }
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ademrejeb/techverse-agent.git"
   }
 }

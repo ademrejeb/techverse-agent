@@ -32,7 +32,8 @@ not a prompt instruction.
   - Other Unix: `RLIMIT_AS`/`RLIMIT_CPU`.
   - Docker: `--network none` (unless explicitly allowed), memory/CPU/pid
     limits, read-only root, tmpfs, no-new-privileges and all capabilities
-    dropped. The configured image must contain the tools being run.
+    dropped. The configured image must contain the tools being run. This backend
+    was live-tested with `alpine:latest`.
   The backend is recorded in the tool result. `strict` fails explicitly when
   bubblewrap is unavailable.
 - **Local API** binds loopback. `tv serve` denies writes unless `--allow-writes`

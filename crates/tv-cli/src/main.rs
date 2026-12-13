@@ -15,8 +15,8 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use args::{
-    AgentCommand, ChatArgs, Cli, Command, ConfigCommand, McpCommand, MemoryCommand, ModelCommand,
-    ProviderCommand, ReplayCommand, RunArgs, SkillCommand,
+    AgentCommand, ChatArgs, Cli, Command, ConfigCommand, LocalCommand, McpCommand, MemoryCommand,
+    ModelCommand, ProviderCommand, ReplayCommand, RunArgs, SkillCommand,
 };
 use tv_core::config::{ApprovalMode, Config, ModelConfig, ProviderConfig};
 use tv_core::credentials::CredentialStore;
@@ -112,6 +112,10 @@ async fn execute(cli: Cli) -> TvResult<i32> {
         Some(Command::Mcp { command }) => mcp_command(command, &config_path, &paths, json).await,
         Some(Command::Memory { command }) => {
             memory_command(command, &config_path, &paths, &cwd, json).await
+        }
+        Some(Command::Local { command }) => {
+            let config = load_merged(&config_path, &cwd)?;
+            local_command(command, &config, json)
         }
         Some(Command::Integrations { probe, query }) => {
             let config = load_merged(&config_path, &cwd)?;
@@ -574,7 +578,8 @@ fn config_path_display(paths: &Paths) -> String {
 }
 
 fn status(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
-    let memory = MemoryStore::open(&paths.database)?;
+    let memory = MemoryStore::open(&paths.database)?
+        .with_ann_config(config.memory.ann_clusters, config.memory.ann_probe);
     let runs = memory.list_runs(10)?;
     let sessions = memory.list_sessions(10)?;
     let integrations = Integrations::from_config(&config.integrations);
@@ -1131,6 +1136,7 @@ async fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) 
             registry: registry_url,
             name,
             sha256,
+            public_key,
         } => {
             if let Some(registry_url) = registry_url {
                 let name = name.ok_or_else(|| {
@@ -1163,13 +1169,25 @@ async fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) 
                     .ok_or_else(|| {
                         TvError::NotFound(format!("skill `{name}` not found after install"))
                     })?;
-                let expected = sha256.or(entry.sha256);
-                if let Some(expected) = expected {
-                    if !registry.verify_skill_sha256(&name, &expected)? {
+                let expected = sha256.or_else(|| entry.sha256.clone());
+                if let Some(expected) = &expected {
+                    if !registry.verify_skill_sha256(&name, expected)? {
                         registry.remove(&name)?;
                         return Err(TvError::Config(format!(
                             "skill `{name}` failed SHA-256 integrity verification"
                         )));
+                    }
+                }
+                if entry.signature.is_some() || index.public_key.is_some() {
+                    let expected = expected.as_deref().ok_or_else(|| {
+                        TvError::Config(format!(
+                            "signed skill `{name}` requires a SHA-256 pin/registry hash"
+                        ))
+                    })?;
+                    if let Err(error) = index.verify_entry(&entry, expected, public_key.as_deref())
+                    {
+                        registry.remove(&name)?;
+                        return Err(error);
                     }
                 }
                 if json_output {
@@ -1607,6 +1625,56 @@ async fn memory_command(
                 println!("deleted memory {id}");
             } else {
                 println!("memory {id} not found");
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn local_command(command: LocalCommand, config: &Config, json_output: bool) -> TvResult<i32> {
+    match command {
+        LocalCommand::Detect => {
+            let hardware = tv_runtime::detect_hardware();
+            let recommendation = tv_runtime::recommendation(&hardware);
+            if json_output {
+                print_json(&json!({
+                    "hardware": hardware,
+                    "recommendation": recommendation,
+                    "configured_engine": config.local.engine,
+                    "binary_present": tv_runtime::local::binary_exists(&config.local),
+                }))?;
+            } else {
+                println!("OS: {}", hardware.os);
+                println!("RAM: {} MB", hardware.ram_mb);
+                for gpu in &hardware.gpus {
+                    println!("GPU: {} ({} MB VRAM)", gpu.name, gpu.vram_mb);
+                }
+                println!("recommendation: {recommendation}");
+                println!(
+                    "local engine: {} (binary present: {})",
+                    config.local.engine,
+                    tv_runtime::local::binary_exists(&config.local)
+                );
+            }
+            Ok(0)
+        }
+        LocalCommand::Plan => {
+            let args = tv_runtime::local::command(&config.local)?;
+            if json_output {
+                print_json(&json!({"argv": args, "config": config.local}))?;
+            } else {
+                println!("{}", args.join(" "));
+            }
+            Ok(0)
+        }
+        LocalCommand::Serve { dry_run } => {
+            let mut child = tv_runtime::local::launch(&config.local, dry_run)?;
+            if let Some(child) = child.as_mut() {
+                println!("local server pid {}", child.id());
+                let status = child
+                    .wait()
+                    .map_err(|error| TvError::Config(format!("local server failed: {error}")))?;
+                return Ok(status.code().unwrap_or(1));
             }
             Ok(0)
         }

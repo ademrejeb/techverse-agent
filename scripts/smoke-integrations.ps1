@@ -43,7 +43,14 @@ try {
     if (-not ($probe -match "vaulta.search") -or -not ($probe -match "trics.impact")) {
         throw "search/impact probe did not report both adapters"
     }
-    Write-Host "PASS: live Vaulta and TRICS adapters responded" -ForegroundColor Green
+    $dockerVersion = & docker info --format '{{.ServerVersion}}' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $dockerVersion) {
+        & $trics --format json lens stats *> $null
+        if ($LASTEXITCODE -ne 0) { throw "TRICS Docker Lens probe failed" }
+        Write-Host "PASS: live Vaulta, TRICS and Docker Lens adapters responded" -ForegroundColor Green
+    } else {
+        Write-Host "PASS: live Vaulta and TRICS adapters responded (Docker daemon unavailable; Lens skipped)" -ForegroundColor Green
+    }
 } finally {
     Pop-Location
     Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue

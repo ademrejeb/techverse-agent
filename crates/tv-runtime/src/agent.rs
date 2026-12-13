@@ -119,7 +119,10 @@ impl AgentRuntime {
             ));
         }
         let router = Router::new(registry.models.clone(), options.config.routing.strategy);
-        let memory = MemoryStore::open(&options.paths.database)?;
+        let memory = MemoryStore::open(&options.paths.database)?.with_ann_config(
+            options.config.memory.ann_clusters,
+            options.config.memory.ann_probe,
+        );
         let integrations = Integrations::from_config(&options.config.integrations);
         let skill_dirs = [
             options.paths.skills.clone(),

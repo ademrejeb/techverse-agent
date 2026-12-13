@@ -147,6 +147,20 @@ tv replay local
 `list`/`inspect` use the collector when available; `local` lists JSONL fallback
 recordings written by `tv`.
 
+## Local inference
+
+```bash
+tv local detect                 # RAM, NVIDIA GPUs, model-class recommendation
+tv local plan                   # llama.cpp/vLLM argv with KV/speculative flags
+tv local serve --dry-run        # print without starting
+tv local serve                  # foreground local server
+```
+
+Configure `[local]` in `config.toml`. `kv_cache` sets llama.cpp
+`--cache-type-k/v`; `draft_model` + `speculative_tokens` add speculative
+decoding flags. vLLM uses `--enable-prefix-caching` and
+`--speculative-model`. Hardware/model-fit estimates are guidance, not promises.
+
 ## Evaluation and integrations
 
 ```bash

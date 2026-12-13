@@ -299,8 +299,39 @@ impl McpClient {
                 self.send(&message).await?;
                 self.receive(id).await
             }
-            Transport::Http { .. } => self.http_request(&message).await,
+            Transport::Http { .. } => {
+                let result = self.http_request(&message).await;
+                if result.is_err() && method != "initialize" {
+                    self.reinitialize_http().await?;
+                    self.http_request(&message).await
+                } else {
+                    result
+                }
+            }
         }
+    }
+
+    async fn reinitialize_http(&mut self) -> TvResult<()> {
+        if let Transport::Http { session_id, .. } = &mut *self.transport {
+            *session_id = None;
+        } else {
+            return Err(TvError::Integration("not an HTTP MCP transport".into()));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "techverse-agent", "version": tv_core::VERSION}
+            }
+        });
+        self.http_request(&message).await?;
+        self.notify("notifications/initialized", json!({})).await?;
+        Ok(())
     }
 
     async fn http_request(&mut self, message: &Value) -> TvResult<Value> {

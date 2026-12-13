@@ -15,6 +15,8 @@ use tv_core::{TvError, TvResult};
 #[derive(Clone)]
 pub struct MemoryStore {
     conn: Arc<Mutex<Connection>>,
+    ann_clusters: usize,
+    ann_probe: usize,
 }
 
 impl MemoryStore {
@@ -28,6 +30,12 @@ impl MemoryStore {
 
     pub fn in_memory() -> TvResult<Self> {
         Self::initialize(Connection::open_in_memory().map_err(storage)?)
+    }
+
+    pub fn with_ann_config(mut self, clusters: usize, probe: usize) -> Self {
+        self.ann_clusters = clusters.max(1);
+        self.ann_probe = probe.max(1);
+        self
     }
 
     fn initialize(conn: Connection) -> TvResult<Self> {
@@ -54,6 +62,18 @@ impl MemoryStore {
                 vector BLOB NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_memory_embeddings_model ON memory_embeddings(model);
+            CREATE TABLE IF NOT EXISTS memory_centroids (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                member_count INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memory_centroids_model ON memory_centroids(model);
+            CREATE TABLE IF NOT EXISTS memory_embedding_clusters (
+                memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                centroid_id INTEGER NOT NULL REFERENCES memory_centroids(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -88,6 +108,8 @@ impl MemoryStore {
         .map_err(storage)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            ann_clusters: 32,
+            ann_probe: 4,
         })
     }
 
@@ -145,7 +167,7 @@ impl MemoryStore {
         )
         .map_err(storage)?;
         if let Some((model, vector)) = embedding {
-            insert_embedding(&conn, &record.id, model, vector)?;
+            insert_embedding(&conn, &record.id, model, vector, self.ann_clusters)?;
         }
         Ok(record)
     }
@@ -162,69 +184,6 @@ impl MemoryStore {
             .query_map(params![limit.max(1) as i64], memory_from_row)
             .map_err(storage)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(storage)
-    }
-
-    pub fn upsert_embedding(&self, memory_id: &str, model: &str, vector: &[f32]) -> TvResult<()> {
-        let conn = self.conn.lock().map_err(lock_error)?;
-        insert_embedding(&conn, memory_id, model, vector)
-    }
-
-    pub fn embedding_count(&self) -> TvResult<u64> {
-        let conn = self.conn.lock().map_err(lock_error)?;
-        conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map(|count| count as u64)
-        .map_err(storage)
-    }
-
-    /// Cosine similarity over locally stored vectors. There is deliberately no
-    /// vector extension: local memory is small enough for an explicit bounded
-    /// scan, and the model/dimension filter prevents cross-model comparison.
-    pub fn semantic_search(
-        &self,
-        project: Option<&str>,
-        query: &[f32],
-        model: &str,
-        limit: usize,
-        min_score: f32,
-    ) -> TvResult<Vec<MemoryRecord>> {
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn.lock().map_err(lock_error)?;
-        let mut statement = conn
-            .prepare(
-                "SELECT m.id, m.project, m.kind, m.content, m.source, m.confidence, m.created_at, m.tags, e.vector
-                 FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
-                 WHERE e.model = ?1 AND (?2 IS NULL OR m.project = ?2)",
-            )
-            .map_err(storage)?;
-        let rows = statement
-            .query_map(params![model, project], |row| {
-                let record = memory_from_row(row)?;
-                let bytes: Vec<u8> = row.get(8)?;
-                Ok((record, bytes))
-            })
-            .map_err(storage)?;
-        let mut hits = Vec::new();
-        for row in rows {
-            let (record, bytes) = row.map_err(storage)?;
-            let vector = decode_vector(&bytes);
-            if vector.len() != query.len() {
-                continue;
-            }
-            let score = cosine(query, &vector);
-            if score >= min_score {
-                hits.push((score, record));
-            }
-        }
-        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
-        Ok(hits
-            .into_iter()
-            .take(limit.max(1))
-            .map(|(_, record)| record)
-            .collect())
     }
 
     pub fn search_memories(
@@ -290,6 +249,172 @@ impl MemoryStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(storage)
     }
 
+    pub fn upsert_embedding(&self, memory_id: &str, model: &str, vector: &[f32]) -> TvResult<()> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        insert_embedding(&conn, memory_id, model, vector, self.ann_clusters)
+    }
+
+    pub fn embedding_count(&self) -> TvResult<u64> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        conn.query_row("SELECT COUNT(*) FROM memory_embeddings", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|count| count as u64)
+        .map_err(storage)
+    }
+
+    /// Cosine similarity over locally stored vectors. There is deliberately no
+    /// vector extension: local memory is small enough for an explicit bounded
+    /// scan, and the model/dimension filter prevents cross-model comparison.
+    pub fn semantic_search(
+        &self,
+        project: Option<&str>,
+        query: &[f32],
+        model: &str,
+        limit: usize,
+        min_score: f32,
+    ) -> TvResult<Vec<MemoryRecord>> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let centroid_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memory_centroids WHERE model = ?1 AND dimensions = ?2",
+                params![model, query.len() as i64],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        let embedding_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memory_embeddings WHERE model = ?1 AND dimensions = ?2",
+                params![model, query.len() as i64],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if centroid_count == 0 || embedding_count <= (self.ann_probe as i64 * 4) {
+            return self.semantic_search_exact(&conn, project, query, model, limit, min_score);
+        }
+
+        let mut centroids = Vec::new();
+        {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, vector FROM memory_centroids
+                     WHERE model = ?1 AND dimensions = ?2",
+                )
+                .map_err(storage)?;
+            let rows = statement
+                .query_map(params![model, query.len() as i64], |row| {
+                    let id: i64 = row.get(0)?;
+                    let bytes: Vec<u8> = row.get(1)?;
+                    Ok((id, decode_vector(&bytes)))
+                })
+                .map_err(storage)?;
+            for row in rows {
+                let (id, vector) = row.map_err(storage)?;
+                if vector.len() == query.len() {
+                    centroids.push((id, cosine(query, &vector)));
+                }
+            }
+        }
+        centroids.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let selected: Vec<i64> = centroids
+            .into_iter()
+            .take(self.ann_probe.min(centroid_count as usize))
+            .map(|(id, _)| id)
+            .collect();
+        if selected.is_empty() {
+            return self.semantic_search_exact(&conn, project, query, model, limit, min_score);
+        }
+        let placeholders = std::iter::repeat_n("?", selected.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT m.id, m.project, m.kind, m.content, m.source, m.confidence, m.created_at, m.tags, e.vector
+             FROM memory_embeddings e
+             JOIN memory_embedding_clusters c ON c.memory_id = e.memory_id
+             JOIN memories m ON m.id = e.memory_id
+             WHERE e.model = ?1 AND (?2 IS NULL OR m.project = ?2) AND c.centroid_id IN ({placeholders})"
+        );
+        let mut statement = conn.prepare(&sql).map_err(storage)?;
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(model.to_string()),
+            project
+                .map(|value| rusqlite::types::Value::Text(value.to_string()))
+                .unwrap_or(rusqlite::types::Value::Null),
+        ];
+        values.extend(selected.into_iter().map(rusqlite::types::Value::Integer));
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                let record = memory_from_row(row)?;
+                let bytes: Vec<u8> = row.get(8)?;
+                Ok((record, bytes))
+            })
+            .map_err(storage)?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (record, bytes) = row.map_err(storage)?;
+            let vector = decode_vector(&bytes);
+            if vector.len() != query.len() {
+                continue;
+            }
+            let score = cosine(query, &vector);
+            if score >= min_score {
+                hits.push((score, record));
+            }
+        }
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(hits
+            .into_iter()
+            .take(limit.max(1))
+            .map(|(_, record)| record)
+            .collect())
+    }
+
+    fn semantic_search_exact(
+        &self,
+        conn: &Connection,
+        project: Option<&str>,
+        query: &[f32],
+        model: &str,
+        limit: usize,
+        min_score: f32,
+    ) -> TvResult<Vec<MemoryRecord>> {
+        let mut statement = conn
+            .prepare(
+                "SELECT m.id, m.project, m.kind, m.content, m.source, m.confidence, m.created_at, m.tags, e.vector
+                 FROM memory_embeddings e JOIN memories m ON m.id = e.memory_id
+                 WHERE e.model = ?1 AND (?2 IS NULL OR m.project = ?2)",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![model, project], |row| {
+                let record = memory_from_row(row)?;
+                let bytes: Vec<u8> = row.get(8)?;
+                Ok((record, bytes))
+            })
+            .map_err(storage)?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (record, bytes) = row.map_err(storage)?;
+            let vector = decode_vector(&bytes);
+            if vector.len() != query.len() {
+                continue;
+            }
+            let score = cosine(query, &vector);
+            if score >= min_score {
+                hits.push((score, record));
+            }
+        }
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(hits
+            .into_iter()
+            .take(limit.max(1))
+            .map(|(_, record)| record)
+            .collect())
+    }
+
     pub fn delete_memory(&self, id: &str) -> TvResult<bool> {
         let conn = self.conn.lock().map_err(lock_error)?;
         let removed = conn
@@ -300,6 +425,11 @@ impl MemoryStore {
             .map_err(storage)?;
         conn.execute(
             "DELETE FROM memory_embeddings WHERE memory_id = ?1",
+            params![id],
+        )
+        .map_err(storage)?;
+        conn.execute(
+            "DELETE FROM memory_embedding_clusters WHERE memory_id = ?1",
             params![id],
         )
         .map_err(storage)?;
@@ -432,6 +562,7 @@ fn insert_embedding(
     memory_id: &str,
     model: &str,
     vector: &[f32],
+    ann_clusters: usize,
 ) -> TvResult<()> {
     if model.trim().is_empty() {
         return Err(TvError::Config("embedding model cannot be empty".into()));
@@ -449,7 +580,81 @@ fn insert_embedding(
         params![memory_id, model, vector.len() as i64, bytes],
     )
     .map_err(storage)?;
+    let centroid_id = assign_centroid(conn, model, vector, ann_clusters)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO memory_embedding_clusters (memory_id, centroid_id)
+         VALUES (?1, ?2)",
+        params![memory_id, centroid_id],
+    )
+    .map_err(storage)?;
     Ok(())
+}
+
+fn assign_centroid(
+    conn: &Connection,
+    model: &str,
+    vector: &[f32],
+    ann_clusters: usize,
+) -> TvResult<i64> {
+    let mut centroids = Vec::new();
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT id, vector, member_count FROM memory_centroids
+                 WHERE model = ?1 AND dimensions = ?2",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![model, vector.len() as i64], |row| {
+                let id: i64 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                let count: i64 = row.get(2)?;
+                Ok((id, decode_vector(&bytes), count))
+            })
+            .map_err(storage)?;
+        for row in rows {
+            centroids.push(row.map_err(storage)?);
+        }
+    }
+    if centroids.len() < ann_clusters.max(1) {
+        conn.execute(
+            "INSERT INTO memory_centroids (model, dimensions, vector, member_count)
+             VALUES (?1, ?2, ?3, 1)",
+            params![
+                model,
+                vector.len() as i64,
+                vector
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<u8>>()
+            ],
+        )
+        .map_err(storage)?;
+        return Ok(conn.last_insert_rowid());
+    }
+    let (id, centroid, count) = centroids
+        .into_iter()
+        .max_by(|a, b| cosine(vector, &a.1).total_cmp(&cosine(vector, &b.1)))
+        .ok_or_else(|| TvError::Tool("no embedding centroid available".into()))?;
+    let next_count = count + 1;
+    let updated: Vec<f32> = centroid
+        .iter()
+        .zip(vector)
+        .map(|(old, new)| (old * count as f32 + new) / next_count as f32)
+        .collect();
+    conn.execute(
+        "UPDATE memory_centroids SET vector = ?1, member_count = ?2 WHERE id = ?3",
+        params![
+            updated
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            next_count,
+            id
+        ],
+    )
+    .map_err(storage)?;
+    Ok(id)
 }
 
 fn decode_vector(bytes: &[u8]) -> Vec<f32> {
@@ -561,6 +766,43 @@ mod tests {
         assert_eq!(store.list_memories(10).unwrap()[0].id, record.id);
         assert!(store.delete_memory(&record.id).unwrap());
         assert_eq!(store.embedding_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn ann_index_returns_semantic_neighbours() {
+        let store = MemoryStore::in_memory().unwrap().with_ann_config(4, 2);
+        let mut expected = String::new();
+        for index in 0..40 {
+            let angle = index as f32 / 40.0 * std::f32::consts::TAU;
+            let vector = [angle.cos(), angle.sin()];
+            let content = format!("memory-{index}");
+            if index == 17 {
+                expected = content.clone();
+            }
+            store
+                .add_memory_with_embedding(
+                    Some("ann"),
+                    "note",
+                    &content,
+                    "test",
+                    0.9,
+                    &[],
+                    Some(("embed-small", &vector)),
+                )
+                .unwrap();
+        }
+        let angle = 17.0 / 40.0 * std::f32::consts::TAU;
+        let results = store
+            .semantic_search(
+                Some("ann"),
+                &[angle.cos(), angle.sin()],
+                "embed-small",
+                5,
+                -1.0,
+            )
+            .unwrap();
+        assert_eq!(results[0].content, expected);
+        assert!(!results.is_empty());
     }
 
     #[test]

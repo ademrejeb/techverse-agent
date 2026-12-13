@@ -508,6 +508,33 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn docker_backend_runs_when_a_daemon_is_available() {
+        let available = std::process::Command::new("docker")
+            .args(["info", "--format", "{{.ServerVersion}}"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !available {
+            return;
+        }
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Docker,
+            memory_mb: 128,
+            cpu_seconds: 30,
+            max_processes: 16,
+            allow_network: false,
+            docker_image: Some("alpine:latest".into()),
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let output = run("echo", &["docker-sandbox".into()], temp.path(), 30, &policy)
+            .await
+            .unwrap();
+        assert!(output.success, "stderr: {}", output.stderr);
+        assert!(output.stdout.contains("docker-sandbox"));
+        assert_eq!(output.backend, "docker");
+    }
+
     #[test]
     fn strict_is_explicit_about_platform_support() {
         let policy = SandboxPolicy {

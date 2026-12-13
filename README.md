@@ -41,12 +41,12 @@ runtime as the product:
 | Model discovery, registry, routing, escalation | Implemented | router tests + live provider discovery command |
 | Agent state loop, context budgets, tool loop | Implemented | end-to-end test with a mock model |
 | Streaming CLI + SSE API (SSE providers) | Implemented | provider/runtime/CLI/server streaming tests |
-| Optional semantic memory | Implemented | provider embeddings + cosine memory + runtime injection tests |
+| Optional semantic memory | Implemented | provider embeddings + IVF ANN + runtime injection tests |
 | OS sandbox | Implemented | Windows Job Object / Unix rlimits / Linux bwrap / optional Docker; sandbox tests |
 | Offline harness eval + trajectory suites | Implemented | `tv eval`, `tv eval --suite`, mock suite test |
 | Workspace tools (read/list/search/write/run/git) | Implemented | tool tests |
 | Approval policy and path safety | Implemented | policy/tool tests |
-| Skills (`SKILL.md` frontmatter, lazy load, local/git install, update, remote registry with SHA-256 pins) | Implemented | skill parser/install/registry tests |
+| Skills (`SKILL.md` frontmatter, local/git install, update, remote registry with SHA-256 + Ed25519 signatures) | Implemented | parser/install/registry/signature tests |
 | MCP stdio + HTTP (initialize, tools/list, tools/call) | Implemented | HTTP MCP integration test |
 | Vaulta adapter (read-only search/show/list) | Implemented | contract parsing test + live probe |
 | TRICS adapter (status/editor/search/impact) | Implemented | contract parsing test + live probe |
@@ -56,7 +56,7 @@ runtime as the product:
 | Local HTTP API for editors | Implemented | server health test |
 | Read-only Ratatui dashboard | Implemented | `cargo check`; terminal UI not automated |
 | VS Code thin client + TRICS diagnostics/impact | Implemented (plain JS) | static extension; diagnostics map TRICS editor protocol |
-| Prompt caching and MCP OAuth | Implemented where the provider/server supports it | Anthropic cache markers, OpenAI automatic, OAuth client-credentials test |
+| Prompt caching and MCP OAuth | Implemented where the provider/server supports it | Anthropic cache markers, OpenAI automatic, OAuth client-credentials + reconnect |
 
 Nothing in the repository is a mock success response. Unavailable integrations
 fail explicitly and are reported as unavailable.
@@ -215,6 +215,8 @@ tv status
 tv doctor
 tv eval                 # offline harness invariant checks
 tv eval --suite evals/example.json   # real model/trajectory scoring
+tv local detect                       # RAM/GPU + model-class recommendation
+tv local plan                         # llama.cpp/vLLM command with KV/spec flags
 tv integrations --probe # Vaulta/TRICS/Replay live adapter probe
 tv --json status
 tv agent list
@@ -455,15 +457,17 @@ More docs:
 
 - Streaming is implemented for providers with SSE; Anthropic/Ollama fall back
   transparently to non-streaming. `POST /v1/run/stream` exposes SSE events.
-- Semantic memory is optional and currently uses a bounded local cosine scan,
-  not an ANN/vector index. Without an embedding provider it is lexical FTS5.
+- Semantic memory is optional and uses a local IVF ANN index; without an
+  embedding provider it is lexical FTS5. ANN quality depends on cluster/probe
+  settings.
 - Windows Job Object/Unix rlimit containment is not a container. Linux bwrap
   and the optional Docker backend provide filesystem/network isolation. The
   Docker backend was not exercised on this machine because no daemon is
   available; it requires an image containing the tools you run.
-- Prompt caching is provider-specific: Anthropic explicit markers; OpenAI
-  automatic. KV-cache control, speculative decoding and hardware profiling are
-  still absent.
+- Prompt caching is provider-specific. `tv local` exposes KV-cache type,
+  flash-attention, GPU layers and speculative-decoding flags for llama.cpp/vLLM;
+  actual model quality/speed depends on the installed engine and model.
+- Semantic search uses a local IVF ANN index; no cross-process vector database.
 - `tv eval` checks harness invariants offline; it is not a model-quality or
   trajectory benchmark. No LLM quality benchmark is claimed.
 - MCP supports stdio, HTTP JSON-RPC, session-id propagation and OAuth
@@ -472,7 +476,8 @@ More docs:
 - The VS Code extension is a thin client; diagnostics and impact are delegated
   to the read-only TRICS editor/Atlas protocol, not reimplemented.
 - Docker sandboxing requires Docker Desktop/Engine and an appropriate image;
-  it is not an always-on daemon and was not live-tested here.
+  it is optional and explicit, not always-on. It was live-tested with
+  `alpine:latest` on this machine.
 - Provider presets are compatibility hints. Capabilities and pricing must be
   verified for the model you route to.
 

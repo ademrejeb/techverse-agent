@@ -11,7 +11,9 @@ npx @vscode/vsce package
 code --install-extension techverse-agent-0.1.0.vsix
 ```
 
-Or copy this folder into your VS Code extensions directory. Ensure `tv` is on
+A packaged VSIX is produced by `npx @vscode/vsce package` (local artifact:
+`techverse-agent-0.1.0.vsix`). Or copy this folder into your VS Code extensions
+directory. Ensure `tv` is on
 `PATH`, or set `tv.executable` in settings.
 
 ## Commands
