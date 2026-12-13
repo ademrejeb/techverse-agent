@@ -23,6 +23,22 @@ impl WorkspacePolicy {
             allowed_commands: vec![
                 "cargo",
                 "git",
+                "echo",
+                "pwd",
+                "ls",
+                "dir",
+                "cat",
+                "type",
+                "head",
+                "tail",
+                "wc",
+                "find",
+                "rg",
+                "grep",
+                "where",
+                "which",
+                "whoami",
+                "date",
                 "npm",
                 "pnpm",
                 "yarn",
@@ -132,7 +148,26 @@ pub fn classify_command(program: &str, args: &[String]) -> RiskLevel {
     }
     if matches!(
         program,
-        "cat" | "ls" | "grep" | "git" | "cargo" | "trics" | "vaulta"
+        "cat"
+            | "ls"
+            | "dir"
+            | "grep"
+            | "rg"
+            | "find"
+            | "head"
+            | "tail"
+            | "wc"
+            | "echo"
+            | "pwd"
+            | "type"
+            | "where"
+            | "which"
+            | "whoami"
+            | "date"
+            | "git"
+            | "cargo"
+            | "trics"
+            | "vaulta"
     ) {
         RiskLevel::Normal
     } else {

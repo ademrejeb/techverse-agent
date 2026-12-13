@@ -417,7 +417,14 @@ impl AgentRuntime {
                 output_tokens: response.usage.output_tokens,
                 finish_reason: response.finish_reason.clone(),
             });
-            let assistant = response.message;
+            let mut assistant = response.message;
+            if assistant.tool_calls.is_empty() {
+                let textual = parse_textual_tool_calls(&assistant.content, &self.tools);
+                if !textual.is_empty() {
+                    assistant.tool_calls = textual;
+                    assistant.content.clear();
+                }
+            }
             if assistant.tool_calls.is_empty() {
                 final_answer = assistant.content.clone();
                 conversation.push(assistant);
@@ -920,6 +927,83 @@ fn infer_task(task: &str, mode: AgentMode, profile: &str) -> TaskKind {
     }
 }
 
+/// Some local models emit a JSON object in the assistant content instead of
+/// native `tool_calls`. Accept that shape only when the name is a registered
+/// tool, so a normal JSON answer is never executed.
+fn parse_textual_tool_calls(content: &str, tools: &ToolRegistry) -> Vec<ToolCall> {
+    let Some(value) = parse_json_value(content) else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match &value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(object) => match object.get("tool_calls") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            _ => vec![&value],
+        },
+        _ => return Vec::new(),
+    };
+    let mut calls = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let name = object
+            .get("name")
+            .or_else(|| object.get("tool"))
+            .or_else(|| object.get("function"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if name.is_empty() || tools.get(name).is_none() {
+            continue;
+        }
+        let raw = object
+            .get("arguments")
+            .or_else(|| object.get("parameters"))
+            .or_else(|| object.get("args"))
+            .or_else(|| object.get("input"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let arguments = match raw {
+            Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
+            value => value,
+        };
+        if !arguments.is_object() {
+            continue;
+        }
+        calls.push(ToolCall {
+            id: format!("text-{}", Uuid::new_v4()),
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    calls
+}
+
+fn parse_json_value(content: &str) -> Option<Value> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
+        rest.rsplit_once("```")
+            .map(|(body, _)| body)
+            .unwrap_or(rest)
+    } else {
+        trimmed
+    };
+    let candidate = fenced.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(candidate) {
+        return Some(value);
+    }
+    let start = candidate.find('{')?;
+    let end = candidate.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&candidate[start..=end]).ok()
+}
+
 pub fn normalize_conversation(messages: &[Message]) -> Vec<Message> {
     let mut output = Vec::new();
     let mut index = 0;
@@ -1126,5 +1210,43 @@ mod tests {
         };
         let results = run_verification(&[command], temp.path(), &policy).await;
         assert!(results[0].success);
+    }
+}
+
+#[cfg(test)]
+mod textual_tool_tests {
+    use super::*;
+
+    #[test]
+    fn parses_registered_tool_from_content() {
+        let tools = ToolRegistry::builtin();
+        let calls = parse_textual_tool_calls(
+            r#"{"name":"run_command","arguments":{"program":"echo","args":["hi"]}}"#,
+            &tools,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "run_command");
+        assert_eq!(calls[0].arguments["program"], "echo");
+    }
+
+    #[test]
+    fn parses_fenced_and_string_arguments() {
+        let tools = ToolRegistry::builtin();
+        let calls = parse_textual_tool_calls(
+            "```json\n{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}\n```",
+            &tools,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "list_dir");
+        assert_eq!(calls[0].arguments["path"], ".");
+    }
+
+    #[test]
+    fn ignores_unknown_names_and_plain_json() {
+        let tools = ToolRegistry::builtin();
+        assert!(
+            parse_textual_tool_calls(r#"{"name":"not_a_tool","arguments":{}}"#, &tools).is_empty()
+        );
+        assert!(parse_textual_tool_calls(r#"{"answer":"hello"}"#, &tools).is_empty());
     }
 }
