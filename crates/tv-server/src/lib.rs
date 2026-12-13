@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
         sse::{Event, Sse},
@@ -19,7 +19,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::info;
 
 use tv_core::config::{ApprovalMode, Config};
@@ -88,7 +88,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/run", post(run))
         .route("/v1/run/stream", post(run_stream))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
-        .layer(CorsLayer::permissive())
+        .layer(cors_layer())
         .with_state(state)
 }
 
@@ -98,9 +98,16 @@ async fn auth(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if request.uri().path() == "/health" || state.token.is_none() {
+    if request.uri().path() == "/health" {
         return next.run(request).await;
     }
+    let Some(expected) = state.token.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"server token is not configured; refusing API requests"})),
+        )
+            .into_response();
+    };
     let supplied = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -110,7 +117,7 @@ async fn auth(
                 .get("x-tv-token")
                 .and_then(|value| value.to_str().ok())
         });
-    if supplied == state.token.as_deref() {
+    if supplied == Some(expected) {
         next.run(request).await
     } else {
         (
@@ -119,6 +126,25 @@ async fn auth(
         )
             .into_response()
     }
+}
+
+fn cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            origin.to_str().is_ok_and(|value| {
+                value.starts_with("http://localhost:")
+                    || value.starts_with("https://localhost:")
+                    || value.starts_with("http://127.0.0.1:")
+                    || value.starts_with("https://127.0.0.1:")
+                    || value.starts_with("vscode-webview://")
+            })
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-tv-token"),
+        ])
 }
 
 async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
@@ -238,8 +264,16 @@ async fn execute_run_with_sink(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut config = state.config.clone();
     if !state.allow_writes {
+        if !body.verification_commands.is_empty() {
+            return Err(TvError::Policy(
+                "verification commands are not accepted by a read-only server".into(),
+            ));
+        }
         config.security.permission = tv_core::models::PermissionLevel::ReadOnly;
         config.execution.approval = ApprovalMode::Deny;
+        // Verification commands are shell execution. A read-only caller must not
+        // be able to reach the shell through the verification step.
+        config.execution.verification_commands.clear();
     }
     let approver: Arc<dyn Approver> = if state.allow_writes {
         state.approver.clone()
@@ -260,7 +294,11 @@ async fn execute_run_with_sink(
     options.mode = body.mode;
     options.session_id = body.session_id;
     options.resume = body.resume;
-    options.verification_commands = body.verification_commands;
+    options.verification_commands = if state.allow_writes {
+        body.verification_commands
+    } else {
+        Vec::new()
+    };
     options.max_iterations = body.max_iterations;
     options.stream_sink = stream_sink;
     runtime.run(options).await
@@ -362,6 +400,86 @@ mod run_tests {
     }
 
     #[tokio::test]
+    async fn missing_server_token_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = ServerState {
+            config: Config::default(),
+            paths: Paths::for_home(temp.path()),
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: None,
+            allow_writes: false,
+        };
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn read_only_server_rejects_verification_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = ServerState {
+            config: Config::default(),
+            paths: Paths::for_home(temp.path()),
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: Some("secret".into()),
+            allow_writes: false,
+        };
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/run")
+                    .header("authorization", "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "task": "say hi",
+                            "verification_commands": ["echo should-not-run"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn hostile_cors_origin_is_not_allowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = ServerState {
+            config: Config::default(),
+            paths: Paths::for_home(temp.path()),
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: Some("secret".into()),
+            allow_writes: false,
+        };
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn run_endpoint_returns_a_report() {
         let temp = tempfile::tempdir().unwrap();
         let base_url = mock_model().await;
@@ -393,7 +511,7 @@ mod run_tests {
             config,
             paths,
             approver: Arc::new(AutoApprover { allow: true }),
-            token: None,
+            token: Some("secret".into()),
             allow_writes: false,
         };
         let response = router(state)
@@ -401,6 +519,7 @@ mod run_tests {
                 Request::builder()
                     .method("POST")
                     .uri("/v1/run")
+                    .header("authorization", "Bearer secret")
                     .header("content-type", "application/json")
                     .body(Body::from(json!({"task":"say hi"}).to_string()))
                     .unwrap(),
@@ -479,7 +598,7 @@ mod stream_tests {
             config,
             paths,
             approver: Arc::new(AutoApprover { allow: false }),
-            token: None,
+            token: Some("secret".into()),
             allow_writes: false,
         };
         let response = router(state)
@@ -487,6 +606,7 @@ mod stream_tests {
                 Request::builder()
                     .method("POST")
                     .uri("/v1/run/stream")
+                    .header("authorization", "Bearer secret")
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::json!({"task":"stream"}).to_string()))
                     .unwrap(),

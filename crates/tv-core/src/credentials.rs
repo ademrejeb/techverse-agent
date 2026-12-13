@@ -129,6 +129,9 @@ fn decrypt(path: &Path, passphrase: &str) -> TvResult<BTreeMap<String, String>> 
     let key = derive_key(passphrase, &salt)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key)
         .map_err(|error| TvError::Config(error.to_string()))?;
+    if nonce.len() != 24 {
+        return Err(TvError::Config("credential nonce must be 24 bytes".into()));
+    }
     let plaintext = cipher
         .decrypt(XNonce::from_slice(&nonce), ciphertext.as_ref())
         .map_err(|_| {
