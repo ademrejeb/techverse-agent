@@ -10,8 +10,8 @@ not a prompt instruction.
   canonical workspace root.
 - **No shell interpolation for tools.** `run_command` takes a program and an
   argument array and spawns it directly. Verification commands are the explicit
-  exception: they come from trusted configuration/CLI and run through the
-  platform shell.
+  shell exception: they come from trusted configuration/CLI and run through the
+  platform shell, inside the same sandbox.
 - **Command policy.** `allowed_commands` and `denied_commands` are checked before
   execution. Risk classification marks destructive/elevated patterns. This is a
   safeguard, not a complete shell parser.
