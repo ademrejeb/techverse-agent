@@ -30,3 +30,13 @@ jobs:
         run: cargo test --workspace
       - name: Release build
         run: cargo build --release -p tv-cli
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit
