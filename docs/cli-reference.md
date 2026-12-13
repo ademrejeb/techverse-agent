@@ -125,6 +125,7 @@ tv memory add "Use WAL for local state" --kind decision --project demo --tags st
 tv memory add "..." --no-embed          # skip vector generation
 tv memory search "durability" --semantic
 tv memory embed --limit 500             # backfill embeddings
+tv memory embed --provider openai --model text-embedding-3-small  # re-embed/migrate
 tv memory list
 tv memory delete <id>
 ```

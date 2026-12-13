@@ -1425,9 +1425,13 @@ async fn mcp_command(
 fn embedding_provider(
     config: &Config,
     paths: &Paths,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
 ) -> Option<(Arc<dyn tv_core::Provider>, String)> {
-    let provider_name = config.memory.embedding_provider.as_deref()?;
-    let model = config.memory.embedding_model.clone()?;
+    let provider_name = provider_override.or(config.memory.embedding_provider.as_deref())?;
+    let model = model_override
+        .map(str::to_string)
+        .or_else(|| config.memory.embedding_model.clone())?;
     let registry = Registry::from_config(config, paths).ok()?;
     let provider = registry.provider(provider_name).ok()?;
     Some((provider, model))
@@ -1455,7 +1459,7 @@ async fn memory_command(
         } => {
             let project = project_arg.as_deref().or(Some(project));
             let records = if semantic {
-                let (provider, model) = embedding_provider(&config, paths).ok_or_else(|| {
+                let (provider, model) = embedding_provider(&config, paths, None, None).ok_or_else(|| {
                     TvError::Config(
                         "semantic search requires memory.embedding_provider and memory.embedding_model"
                             .into(),
@@ -1506,7 +1510,7 @@ async fn memory_command(
             let project = project_arg.as_deref().or(Some(project));
             let mut embedding: Option<(String, Vec<f32>)> = None;
             if !no_embed {
-                if let Some((provider, model)) = embedding_provider(&config, paths) {
+                if let Some((provider, model)) = embedding_provider(&config, paths, None, None) {
                     match provider.embed(&model, std::slice::from_ref(&content)).await {
                         Ok(vectors) => {
                             if let Some(vector) = vectors.into_iter().next() {
@@ -1553,10 +1557,20 @@ async fn memory_command(
             }
             Ok(0)
         }
-        MemoryCommand::Embed { limit } => {
-            let (provider, model) = embedding_provider(&config, paths).ok_or_else(|| {
+        MemoryCommand::Embed {
+            limit,
+            provider: provider_override,
+            model: model_override,
+        } => {
+            let (provider, model) = embedding_provider(
+                &config,
+                paths,
+                provider_override.as_deref(),
+                model_override.as_deref(),
+            )
+            .ok_or_else(|| {
                 TvError::Config(
-                    "memory embedding requires memory.embedding_provider and memory.embedding_model"
+                    "memory embedding requires memory.embedding_provider and memory.embedding_model, or --provider/--model"
                         .into(),
                 )
             })?;

@@ -68,7 +68,8 @@ token usage and verifies that the run/report/recording were persisted.
 ### Not implemented / honest gaps
 
 - KV-cache control, speculative decoding, hardware profiling.
-- ANN/vector index and cross-provider embedding migration (linear scan is bounded).
+- ANN/vector index (linear scan is bounded; provider/model migration via
+  `memory embed --provider --model` is implemented).
 - Larger model-quality dataset/regression gates; suites exist but no benchmark corpus.
 - Full live smoke of Vaulta search and TRICS impact/guard (the probe script
   checks capabilities/status; the workspace binaries are available).

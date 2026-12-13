@@ -335,6 +335,12 @@ pub enum MemoryCommand {
     Embed {
         #[arg(long, default_value_t = 500)]
         limit: usize,
+        /// Override the configured embedding provider for this backfill.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Override the configured embedding model for this backfill.
+        #[arg(long)]
+        model: Option<String>,
     },
     List {
         #[arg(long, default_value_t = 20)]
