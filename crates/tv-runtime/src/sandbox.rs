@@ -169,9 +169,13 @@ async fn run_command(
     #[cfg(not(unix))]
     let _ = policy;
 
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|error| TvError::Tool(format!("could not start `{program}`: {error}")))?;
+    #[cfg(windows)]
+    let mut child = child;
+    #[cfg(not(windows))]
+    let child = child;
     #[cfg(windows)]
     let _job = match policy {
         Some(policy) => match windows_job::attach(&child, policy) {

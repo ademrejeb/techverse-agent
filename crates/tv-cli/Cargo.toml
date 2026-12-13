@@ -16,10 +16,8 @@ tv-memory = { path = "../tv-memory" }
 tv-integrations = { path = "../tv-integrations" }
 tv-runtime = { path = "../tv-runtime" }
 tv-server = { path = "../tv-server" }
-anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
