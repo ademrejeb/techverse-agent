@@ -158,6 +158,7 @@ impl Default for AgentProfile {
             mode: AgentMode::Autonomous,
             tools: vec![
                 "read_file".into(),
+                "write_file".into(),
                 "list_dir".into(),
                 "search_text".into(),
                 "git_status".into(),
@@ -165,6 +166,8 @@ impl Default for AgentProfile {
                 "run_command".into(),
                 "vaulta_search".into(),
                 "trics_status".into(),
+                "trics_search".into(),
+                "trics_impact".into(),
                 "techverse_analyze".into(),
                 "replay_status".into(),
                 "load_skill".into(),
