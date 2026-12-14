@@ -561,6 +561,14 @@ pub enum ReplayCommand {
     Inspect {
         id: String,
     },
+    /// Compact evidence digest for a recording (or the latest recording).
+    Digest {
+        /// Recording id; omit to use the latest recording.
+        id: Option<String>,
+        /// Approximate token budget for the digest.
+        #[arg(long, default_value_t = 1200)]
+        budget: usize,
+    },
     /// List local fallback recordings written by tv.
     Local,
 }

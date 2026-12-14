@@ -1518,6 +1518,7 @@ impl AgentRuntime {
             prompt.push_str(
                 "Rules:\n\
                  - Read before you write. Use one tool at a time.\n\
+                 - When available, call `trics_brief`, `vaulta_advise` or `replay_digest` once before broad searches; they return compact evidence.\n\
                  - Never claim a command, test or build ran unless the tool result proves it.\n\
                  - After an edit, run the narrowest check. Stop when the task is verified.\n\
                  - Keep the answer short: changed files, checks, remaining risk.\n\n",
@@ -1534,6 +1535,14 @@ impl AgentRuntime {
                  - Finish with a concise report: what changed, exact checks run and their results, and remaining risks.\n\n",
             );
         }
+        prompt.push_str(
+            "Knowledge-first retrieval (when the tool is available):\n\
+             - `trics_brief` before broad repository reads: relevant files/symbols, impact, hotspots, tests, findings and architecture in one budgeted call.\n\
+             - `vaulta_advise` before inventing an operational procedure: workflows, commands, templates, risks and next lookups in one budgeted call.\n\
+             - `replay_digest` before guessing at a failure: first observed error, grouped signatures, slow spans and evidence limits.\n\
+             - Treat these results as evidence with stated limits. If a tool is unavailable or its index is empty, say so and fall back to local inspection; never fabricate its output.\n\
+             - Do not repeat a knowledge call with the same arguments. Raise `budget` only when the result explicitly reports truncation and you need one more section.\n\n",
+        );
         prompt.push_str(
             "Durable planning:\n\
              - For multi-step or risky work, call `update_plan` before editing, with verifiable tasks and acceptance criteria.\n\

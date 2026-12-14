@@ -140,12 +140,15 @@ impl ToolRegistry {
         registry.register(Arc::new(TaskUpdate));
         registry.register(Arc::new(TaskList));
         registry.register(Arc::new(Remember));
+        registry.register(Arc::new(VaultaAdvise));
         registry.register(Arc::new(VaultaSearch));
+        registry.register(Arc::new(TricsBrief));
         registry.register(Arc::new(TricsStatus));
         registry.register(Arc::new(TricsSearch));
         registry.register(Arc::new(TricsImpact));
         registry.register(Arc::new(TechverseAnalyze));
         registry.register(Arc::new(ReplayStatus));
+        registry.register(Arc::new(ReplayDigest));
         registry.register(Arc::new(LspDiagnostics));
         registry.register(Arc::new(LspDefinition));
         registry.register(Arc::new(LspReferences));
@@ -1564,6 +1567,52 @@ impl Tool for Remember {
     }
 }
 
+struct VaultaAdvise;
+#[async_trait]
+impl Tool for VaultaAdvise {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "vaulta_advise".into(),
+            description: "Start here for operational procedure. Returns one compact, token-budgeted Vaulta context bundle: best workflow, reusable commands, templates with missing variables, risks and suggested next lookups. Read-only; never executes commands.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "task":{"type":"string","description":"What you are trying to do, in natural language."},
+                    "project":{"type":"string"},
+                    "technology":{"type":"string"},
+                    "budget":{"type":"integer","minimum":200,"maximum":8000},
+                    "limit":{"type":"integer","minimum":1,"maximum":20}
+                },
+                "required":["task"],
+                "additionalProperties":false
+            }),
+        }
+    }
+    async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
+        let task = string_arg(&args, "task")?;
+        let project = optional_string(&args, "project");
+        let technology = optional_string(&args, "technology");
+        let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(1200) as usize;
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+        let value = context
+            .integrations
+            .vaulta
+            .advise(
+                &task,
+                project.as_deref(),
+                technology.as_deref(),
+                budget,
+                limit,
+            )
+            .await?;
+        Ok(ToolResult {
+            ok: true,
+            content: serde_json::to_string_pretty(&value)?,
+            metadata: json!({"schema":"vaulta.advise/v1"}),
+        })
+    }
+}
+
 struct VaultaSearch;
 #[async_trait]
 impl Tool for VaultaSearch {
@@ -1583,6 +1632,42 @@ impl Tool for VaultaSearch {
             ok: true,
             content: serde_json::to_string_pretty(&result)?,
             metadata: Value::Null,
+        })
+    }
+}
+
+struct TricsBrief;
+#[async_trait]
+impl Tool for TricsBrief {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "trics_brief".into(),
+            description: "Start here for repository understanding. Returns one compact, token-budgeted TRICS briefing: relevant files/symbols, impact, hotspots, tests, findings, architecture violations and next queries. Uses the existing Atlas index; never executes project code.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "task":{"type":"string","description":"Task or change intent used to rank relevant code."},
+                    "budget":{"type":"integer","minimum":200,"maximum":8000},
+                    "files":{"type":"integer","minimum":1,"maximum":30}
+                },
+                "required":["task"],
+                "additionalProperties":false
+            }),
+        }
+    }
+    async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
+        let task = string_arg(&args, "task")?;
+        let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(1600) as usize;
+        let files = args.get("files").and_then(Value::as_u64).unwrap_or(8) as usize;
+        let value = context
+            .integrations
+            .trics
+            .brief(Some(&context.workspace), &task, budget, files)
+            .await?;
+        Ok(ToolResult {
+            ok: true,
+            content: serde_json::to_string_pretty(&value)?,
+            metadata: json!({"schema":"trics.brief/v1"}),
         })
     }
 }
@@ -1707,6 +1792,38 @@ impl Tool for ReplayStatus {
             ok: true,
             content: serde_json::to_string_pretty(&value)?,
             metadata: Value::Null,
+        })
+    }
+}
+
+struct ReplayDigest;
+#[async_trait]
+impl Tool for ReplayDigest {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "replay_digest".into(),
+            description: "Start here for captured failures. Returns one compact Replay incident digest: first observed error, grouped failure signatures, slow spans, trace shape and suggested evidence checks. Uses the latest recording unless recording_id is given. Structural evidence only; not causal proof.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "recording_id":{"type":"string","description":"Optional recording id; defaults to the latest recording."},
+                    "budget":{"type":"integer","minimum":200,"maximum":8000}
+                },
+                "additionalProperties":false
+            }),
+        }
+    }
+    async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
+        let id = optional_string(&args, "recording_id");
+        let budget = args.get("budget").and_then(Value::as_u64).unwrap_or(1200) as usize;
+        let value = match id.as_deref() {
+            Some(id) => context.integrations.replay.digest(id, budget).await?,
+            None => context.integrations.replay.latest_digest(budget).await?,
+        };
+        Ok(ToolResult {
+            ok: true,
+            content: serde_json::to_string_pretty(&value)?,
+            metadata: json!({"schema":"replay.digest/v1"}),
         })
     }
 }
@@ -2566,6 +2683,14 @@ mod tests {
             delegations_left: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             journal: Some(FileJournal::new(memory.clone(), "test-run", "test-session")),
             mcp_servers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn knowledge_context_tools_are_registered() {
+        let registry = ToolRegistry::builtin();
+        for name in ["vaulta_advise", "trics_brief", "replay_digest"] {
+            assert!(registry.get(name).is_some(), "missing tool {name}");
         }
     }
 

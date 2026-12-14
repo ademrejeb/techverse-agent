@@ -237,12 +237,15 @@ impl Default for AgentProfile {
                 "mcp_list_prompts".into(),
                 "mcp_get_prompt".into(),
                 "remember".into(),
+                "vaulta_advise".into(),
                 "vaulta_search".into(),
+                "trics_brief".into(),
                 "trics_status".into(),
                 "trics_search".into(),
                 "trics_impact".into(),
                 "techverse_analyze".into(),
                 "replay_status".into(),
+                "replay_digest".into(),
                 "load_skill".into(),
                 "delegate_agent".into(),
             ],
@@ -1096,6 +1099,17 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.default_profile, "engineer");
         assert!(parsed.profiles.contains_key("security"));
+    }
+
+    #[test]
+    fn default_profile_exposes_knowledge_context_tools() {
+        let profile = AgentProfile::default();
+        for tool in ["vaulta_advise", "trics_brief", "replay_digest"] {
+            assert!(
+                profile.tools.iter().any(|name| name == tool),
+                "default profile missing {tool}"
+            );
+        }
     }
 
     #[test]

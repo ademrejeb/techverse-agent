@@ -2763,6 +2763,26 @@ async fn integrations_command(
                 Ok(value) => reports.push(json!({"name":"vaulta.probe","ok":true,"detail":format!("{} commands", value.pointer("/commands").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0))})),
                 Err(error) => { failures += 1; reports.push(json!({"name":"vaulta.probe","ok":false,"detail":error.to_string()})); }
             }
+            match integrations
+                .vaulta
+                .advise(query.unwrap_or("agent context probe"), None, None, 400, 3)
+                .await
+            {
+                Ok(value) => reports.push(json!({
+                    "name": "vaulta.advise",
+                    "ok": true,
+                    "detail": format!(
+                        "{} estimated tokens",
+                        value.get("estimated_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                    ),
+                })),
+                Err(error) => {
+                    failures += 1;
+                    reports.push(
+                        json!({"name":"vaulta.advise","ok":false,"detail":error.to_string()}),
+                    );
+                }
+            }
         } else {
             failures += 1;
             reports.push(json!({"name":"vaulta.probe","ok":false,"detail":"vaulta unavailable"}));
@@ -2775,6 +2795,21 @@ async fn integrations_command(
                     failures += 1;
                     reports
                         .push(json!({"name":"trics.probe","ok":false,"detail":error.to_string()}));
+                }
+            }
+            match integrations.trics.brief(Some(workspace), query.unwrap_or("agent context probe"), 500, 5).await {
+                Ok(value) => reports.push(json!({
+                    "name": "trics.brief",
+                    "ok": true,
+                    "detail": format!(
+                        "{} relevant file(s), {} estimated tokens",
+                        value.get("relevant_files").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0),
+                        value.get("estimated_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                    ),
+                })),
+                Err(error) => {
+                    failures += 1;
+                    reports.push(json!({"name":"trics.brief","ok":false,"detail":error.to_string()}));
                 }
             }
         } else {
@@ -2811,7 +2846,29 @@ async fn integrations_command(
         }
         if integrations.replay.enabled() {
             match integrations.replay.health().await {
-                Ok(value) => reports.push(json!({"name":"replay.probe","ok":true,"detail":value})),
+                Ok(value) => {
+                    let recordings = value
+                        .get("recordings")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    reports.push(json!({"name":"replay.probe","ok":true,"detail":value}));
+                    if recordings > 0 {
+                        match integrations.replay.latest_digest(500).await {
+                            Ok(digest) => reports.push(json!({
+                                "name": "replay.digest",
+                                "ok": true,
+                                "detail": format!(
+                                    "{} estimated tokens",
+                                    digest.get("estimatedTokens").and_then(|v| v.as_u64()).unwrap_or(0)
+                                ),
+                            })),
+                            Err(error) => {
+                                failures += 1;
+                                reports.push(json!({"name":"replay.digest","ok":false,"detail":error.to_string()}));
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     failures += 1;
                     reports
@@ -2926,6 +2983,73 @@ async fn replay_command(
                             }
                         }
                         Err(_) => return Err(error),
+                    }
+                }
+            }
+            Ok(0)
+        }
+        ReplayCommand::Digest { id, budget } => {
+            let value = match id {
+                Some(id) => replay.digest(&id, budget).await?,
+                None => replay.latest_digest(budget).await?,
+            };
+            if json_output {
+                print_json(&value)?;
+            } else {
+                println!(
+                    "{}",
+                    value
+                        .get("summary")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Replay digest")
+                );
+                if let Some(first) = value.get("firstError") {
+                    println!(
+                        "\nfirst error: seq={} type={} message={}",
+                        first
+                            .get("seq")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
+                        first
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("-"),
+                        first
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                    );
+                }
+                for failure in value
+                    .get("failures")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    println!(
+                        "failure x{} {} — {}",
+                        failure
+                            .get("count")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(0),
+                        failure
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("-"),
+                        failure
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                    );
+                }
+                for check in value
+                    .get("suggestedChecks")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(check) = check.as_str() {
+                        println!("next: {check}");
                     }
                 }
             }

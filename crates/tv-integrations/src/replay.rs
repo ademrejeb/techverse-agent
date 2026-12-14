@@ -204,6 +204,60 @@ impl ReplayAdapter {
         )
     }
 
+    /// One compact incident digest for an agent: first error, grouped failure
+    /// signatures, slow spans, trace shape and evidence limits.
+    pub async fn digest(&self, id: &str, budget: usize) -> TvResult<Value> {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            return Err(TvError::Integration("invalid Replay recording id".into()));
+        }
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                &format!(
+                    "/api/v1/recordings/{id}/digest?budget={}",
+                    budget.clamp(200, 8_000)
+                ),
+            )
+            .send()
+            .await
+            .map_err(|error| TvError::Integration(format!("Replay digest failed: {error}")))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| TvError::Integration(error.to_string()))?;
+        if !status.is_success() {
+            return Err(TvError::Integration(format!(
+                "Replay digest returned HTTP {}: {}",
+                status.as_u16(),
+                tv_core::util::truncate_chars(&text, 500)
+            )));
+        }
+        let value: Value = serde_json::from_str(&text)?;
+        let schema = value
+            .get("schema")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if schema != "replay.digest/v1" {
+            return Err(TvError::Integration(format!(
+                "Replay returned schema `{schema}`; expected replay.digest/v1 (upgrade Replay)"
+            )));
+        }
+        Ok(value)
+    }
+
+    pub async fn latest_digest(&self, budget: usize) -> TvResult<Value> {
+        let mut recordings = self.list_recordings(1).await?;
+        let recording = recordings
+            .pop()
+            .ok_or_else(|| TvError::NotFound("no Replay recordings yet".into()))?;
+        self.digest(&recording.id, budget).await
+    }
+
     pub async fn get_recording(&self, id: &str) -> TvResult<Value> {
         let response = self
             .request(reqwest::Method::GET, &format!("/api/v1/recordings/{id}"))
@@ -410,5 +464,32 @@ mod http_tests {
         ];
         let result = adapter.record("run-1", "task", &events).await.unwrap();
         assert_eq!(result.accepted, 2);
+    }
+
+    #[tokio::test]
+    async fn replay_digest_requests_budget_and_checks_schema() {
+        let app = Router::new().route(
+            "/api/v1/recordings/run-1/digest",
+            axum::routing::get(
+                |axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    assert_eq!(params.get("budget").map(String::as_str), Some("900"));
+                    Json(json!({"schema":"replay.digest/v1","recording":{"id":"run-1"}}))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = tv_core::config::ReplayConfig {
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            token_env: None,
+            application: "techverse-agent".into(),
+        };
+        let adapter = ReplayAdapter::new(&config);
+        let value = adapter.digest("run-1", 900).await.unwrap();
+        assert_eq!(value["schema"], "replay.digest/v1");
     }
 }

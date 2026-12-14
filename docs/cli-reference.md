@@ -190,6 +190,7 @@ all retrieval is lexical and that limitation is explicit.
 ```bash
 tv replay list
 tv replay inspect <recording-id>
+tv replay digest [<recording-id>] [--budget 1200]
 tv replay local
 ```
 

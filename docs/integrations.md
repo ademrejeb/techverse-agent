@@ -23,14 +23,20 @@ command = "vaulta"
 timeout_seconds = 30
 ```
 
-Used by the model through `vaulta_search`. The adapter calls:
+Used by the model through `vaulta_advise` (one compact context bundle) and
+`vaulta_search` (targeted lookup). The adapter calls:
 
 ```bash
+vaulta --json advise "<task>" --budget 1200 --limit 5 [--project <name>] [--tech <name>]
 vaulta --json search "<query>" --limit 10 [--project <name>]
 vaulta --json show <id>
 vaulta --json list --limit <n>
 vaulta --json capabilities
 ```
+
+`vaulta_advise` returns `vaulta.advise/v1`: best workflow, reusable commands,
+templates with missing variables, risk warnings and next read-only lookups,
+trimmed to the requested token budget.
 
 It never calls `vaulta run`, capture or any mutating command. A retrieved
 command is evidence for the model; the harness does not execute it.
@@ -62,6 +68,9 @@ timeout_seconds = 120
 
 Tools:
 
+- `trics_brief` -> `trics --format json brief "<task>" --budget 1600 --files 8`
+  (one token-budgeted briefing: relevant files/symbols, impact, hotspots, tests,
+  findings, architecture and next queries; `trics.brief/v1`)
 - `trics_status` -> `trics --format json status`
 - `trics_search` -> `trics --format json atlas search "<query>"`
 - `trics_impact` -> `trics --format json atlas impact [--file <path>]`
@@ -97,11 +106,20 @@ The harness sends redacted `tv.*` events to `POST /api/v1/ingest` in batches of
 `<TV_HOME>/recordings/<run_id>.jsonl`. A Replay failure does not change the
 agent result.
 
+Tools:
+
+- `replay_digest` -> `GET /api/v1/recordings/{id}/digest?budget=1200`, or the
+  latest recording when no id is given. Returns `replay.digest/v1`: first
+  observed error, grouped failure signatures, slow spans, trace shape, timeline
+  and evidence limits. Structural evidence only, not causal proof.
+- `replay_status` -> `GET /api/v1/health`.
+
 Inspect:
 
 ```bash
 tv replay list
 tv replay inspect <recording-id>
+tv replay digest [<recording-id>] [--budget 1200]
 tv replay local
 ```
 
@@ -142,8 +160,10 @@ tv run "review the auth change; use TRICS impact, then suggest focused tests" \
   --profile reviewer --verify "cargo test"
 ```
 
-The model can call `trics_impact`, `vaulta_search`, `read_file`, etc. Every
-result is evidence; the final report must state what was actually run.
+The model calls `trics_brief` / `vaulta_advise` / `replay_digest` first for
+compact context, then falls back to `trics_impact`, `vaulta_search`, `read_file`
+and other local tools. Every result is evidence; the final report must state
+what was actually run and any tool/index limitation.
 
 ## Live smoke
 

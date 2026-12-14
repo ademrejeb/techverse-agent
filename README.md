@@ -55,9 +55,9 @@ runtime as the product:
 | Approval policy and path safety | Implemented | policy/tool tests |
 | Skills (`SKILL.md` frontmatter, local/git install, update, remote registry with SHA-256 + Ed25519 signatures) | Implemented | parser/install/registry/signature tests |
 | MCP stdio + HTTP (initialize, tools/list, tools/call) | Implemented | HTTP MCP integration test |
-| Vaulta adapter (read-only search/show/list) | Implemented | contract parsing test + live probe |
-| TRICS adapter (status/editor/search/impact) | Implemented | contract parsing test + live probe |
-| Replay adapter (event ingest + local fallback) | Implemented | HTTP ingest test |
+| Vaulta adapter (read-only advise/search/show/list) | Implemented | advise schema test + live probe |
+| TRICS adapter (brief/status/editor/search/impact) | Implemented | brief schema test + live probe |
+| Replay adapter (digest + event ingest + local fallback) | Implemented | HTTP digest/ingest tests |
 | TechVerse `tech-debt` adapter | Implemented, optional | JSON contract parsing test |
 | CLI (`init`, `doctor`, tasks, tools, run, plan, chat, review, diff, resume, export, restore, hooks, lsp, providers, models, skills, MCP, memory, replay, config, serve) | Implemented | CLI offline smoke test |
 | Local HTTP API for editors | Implemented | server health test |
@@ -445,10 +445,10 @@ outside the repository.
 The harness integrates existing TechVerse projects through their contracts,
 not by duplicating them:
 
-- **Vaulta** — read-only command search/show/list (`vaulta --json ...`).
+- **Vaulta** — read-only command advice/search/show/list (`vaulta_advise` returns one budgeted procedure bundle).
 - **TRICS** — read-only status, Atlas search/impact, editor diagnostics
   (`trics --format json ...`).
-- **Replay** — agent execution events sent to the local collector
+- **Replay** — agent execution events sent to the local collector and compact incident digests (`replay_digest`)
   (`POST /api/v1/ingest`) with a local JSONL fallback.
 - **TechVerse `tech-debt` engine** — optional external binary, consumed through
   its JSON output.

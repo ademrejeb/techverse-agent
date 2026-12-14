@@ -52,6 +52,30 @@ impl TricsAdapter {
             .await
     }
 
+    /// One compact, token-budgeted repository briefing: relevant files and
+    /// symbols, impact, hotspots, findings, architecture and next queries.
+    pub async fn brief(
+        &self,
+        workspace: Option<&std::path::Path>,
+        task: &str,
+        budget: usize,
+        files: usize,
+    ) -> TvResult<Value> {
+        let args = vec![
+            "--format".into(),
+            "json".into(),
+            "brief".into(),
+            task.to_string(),
+            "--budget".into(),
+            budget.clamp(200, 8_000).to_string(),
+            "--files".into(),
+            files.clamp(1, 30).to_string(),
+        ];
+        let value = self.run_json_in(workspace, &args).await?;
+        require_brief_schema(&value)?;
+        Ok(value)
+    }
+
     pub async fn atlas_search(
         &self,
         workspace: Option<&std::path::Path>,
@@ -91,6 +115,19 @@ impl TricsAdapter {
     }
 }
 
+fn require_brief_schema(value: &Value) -> TvResult<()> {
+    let schema = value
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if schema != "trics.brief/v1" {
+        return Err(tv_core::TvError::Integration(format!(
+            "TRICS returned schema `{schema}`; expected trics.brief/v1 (upgrade TRICS)"
+        )));
+    }
+    Ok(())
+}
+
 fn strs(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
 }
@@ -113,4 +150,30 @@ pub fn summarize_status(value: &Value) -> String {
     format!(
         "TRICS project {project}: {files} files, {findings} open findings, {containers} containers"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn brief_schema_is_required() {
+        assert!(require_brief_schema(&json!({"schema":"trics.brief/v1"})).is_ok());
+        assert!(require_brief_schema(&json!({"schema":"trics.status/v1"})).is_err());
+    }
+
+    #[test]
+    fn status_summary_reports_counts() {
+        let value = json!({
+            "project": {"name": "demo"},
+            "files": 12,
+            "findings": {"open": 3},
+            "docker": {"containers": 2}
+        });
+        assert_eq!(
+            summarize_status(&value),
+            "TRICS project demo: 12 files, 3 open findings, 2 containers"
+        );
+    }
 }

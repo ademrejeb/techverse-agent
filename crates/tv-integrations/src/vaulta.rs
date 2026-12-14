@@ -93,6 +93,38 @@ impl VaultaAdapter {
             .await
     }
 
+    /// One compact context bundle for an agent: workflow, commands, templates,
+    /// hazards and next retrieval steps. Read-only and token-budgeted by Vaulta.
+    pub async fn advise(
+        &self,
+        task: &str,
+        project: Option<&str>,
+        technology: Option<&str>,
+        budget: usize,
+        limit: usize,
+    ) -> TvResult<Value> {
+        let mut args = vec![
+            "--json".into(),
+            "advise".into(),
+            task.to_string(),
+            "--budget".into(),
+            budget.clamp(200, 8_000).to_string(),
+            "--limit".into(),
+            limit.clamp(1, 20).to_string(),
+        ];
+        if let Some(project) = project {
+            args.push("--project".into());
+            args.push(project.to_string());
+        }
+        if let Some(technology) = technology {
+            args.push("--tech".into());
+            args.push(technology.to_string());
+        }
+        let value = self.runner.run_json(&args).await?;
+        require_advice_schema(&value)?;
+        Ok(value)
+    }
+
     pub async fn search(
         &self,
         query: &str,
@@ -143,6 +175,19 @@ impl VaultaAdapter {
     }
 }
 
+fn require_advice_schema(value: &Value) -> TvResult<()> {
+    let schema = value
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if schema != "vaulta.advise/v1" {
+        return Err(tv_core::TvError::Integration(format!(
+            "Vaulta returned schema `{schema}`; expected vaulta.advise/v1 (upgrade Vaulta)"
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse_search(value: &Value) -> TvResult<VaultaSearch> {
     serde_json::from_value(value.clone()).map_err(|error| {
         tv_core::TvError::Integration(format!("unexpected Vaulta search response: {error}"))
@@ -159,6 +204,13 @@ pub fn parse_command(value: &Value) -> TvResult<VaultaCommand> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn advise_schema_is_required() {
+        assert!(require_advice_schema(&json!({"schema":"vaulta.advise/v1"})).is_ok());
+        assert!(require_advice_schema(&json!({"schema":"vaulta.search/v1"})).is_err());
+        assert!(require_advice_schema(&json!({})).is_err());
+    }
 
     #[test]
     fn parses_search_response_contract() {
