@@ -2052,6 +2052,9 @@ fn is_weak_model(model: &ModelProfile) -> bool {
 /// plan, without dozens of overlapping choices.
 fn essential_tools(allowed: &[String]) -> Vec<String> {
     const ESSENTIAL: &[&str] = &[
+        "trics_brief",
+        "vaulta_advise",
+        "replay_digest",
         "read_file",
         "search_text",
         "list_dir",
@@ -2641,6 +2644,9 @@ mod planning_tests {
         assert!(is_weak_model(&model));
         let tools = essential_tools(&[]);
         assert!(tools.contains(&"read_file".to_string()));
+        assert!(tools.contains(&"trics_brief".to_string()));
+        assert!(tools.contains(&"vaulta_advise".to_string()));
+        assert!(tools.contains(&"replay_digest".to_string()));
         assert!(!tools.contains(&"delegate_agent".to_string()));
         model.local = false;
         assert!(!is_weak_model(&model));

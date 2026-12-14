@@ -825,9 +825,35 @@ impl Config {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&text)?;
+        let mut config: Config = toml::from_str(&text)?;
+        config.upgrade_knowledge_tools();
         config.validate()?;
         Ok(config)
+    }
+
+    /// Existing configs pin explicit profile tool lists. When a profile already
+    /// opts into an ecosystem integration, add its compact knowledge tool so
+    /// upgrades do not silently hide it behind the old allowlist.
+    pub fn upgrade_knowledge_tools(&mut self) {
+        for profile in self.profiles.values_mut() {
+            let tools = &mut profile.tools;
+            let insert_before = |tools: &mut Vec<String>, anchor: &str, new_tool: &str| {
+                if tools.iter().any(|tool| tool == anchor)
+                    && !tools.iter().any(|tool| tool == new_tool)
+                {
+                    if let Some(index) = tools.iter().position(|tool| tool == anchor) {
+                        tools.insert(index, new_tool.to_string());
+                    }
+                }
+            };
+            insert_before(tools, "vaulta_search", "vaulta_advise");
+            insert_before(tools, "trics_status", "trics_brief");
+            if tools.iter().any(|tool| tool == "replay_status")
+                && !tools.iter().any(|tool| tool == "replay_digest")
+            {
+                tools.push("replay_digest".to_string());
+            }
+        }
     }
 
     pub fn load_workspace(global: &Path, workspace: &Path) -> TvResult<Self> {
@@ -841,9 +867,10 @@ impl Config {
         let mut base_value =
             toml::Value::try_from(&base).map_err(|error| TvError::Config(error.to_string()))?;
         merge_toml(&mut base_value, overlay);
-        let config: Config = base_value
+        let mut config: Config = base_value
             .try_into()
             .map_err(|error| TvError::Config(error.to_string()))?;
+        config.upgrade_knowledge_tools();
         config.validate()?;
         Ok(config)
     }
@@ -1099,6 +1126,45 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.default_profile, "engineer");
         assert!(parsed.profiles.contains_key("security"));
+    }
+
+    #[test]
+    fn existing_profiles_gain_knowledge_tools_on_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let mut config = Config::default();
+        let engineer = config.profiles.get_mut("engineer").unwrap();
+        engineer.tools = vec![
+            "read_file".into(),
+            "vaulta_search".into(),
+            "trics_status".into(),
+            "replay_status".into(),
+        ];
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let tools = &loaded.profiles["engineer"].tools;
+        for expected in [
+            "vaulta_advise",
+            "vaulta_search",
+            "trics_brief",
+            "trics_status",
+            "replay_status",
+            "replay_digest",
+        ] {
+            assert!(
+                tools.iter().any(|tool| tool == expected),
+                "missing {expected}"
+            );
+        }
+        let advise = tools
+            .iter()
+            .position(|tool| tool == "vaulta_advise")
+            .unwrap();
+        let search = tools
+            .iter()
+            .position(|tool| tool == "vaulta_search")
+            .unwrap();
+        assert!(advise < search);
     }
 
     #[test]
