@@ -12,8 +12,9 @@ use uuid::Uuid;
 use tv_core::config::{ApprovalMode, Config};
 use tv_core::events::{redact, EventEnvelope, RunEvent};
 use tv_core::models::{
-    AgentMode, ChatRequest, ChatResponse, ContextReport, Message, ModelProfile, Role, RunReport,
-    SessionState, TaskKind, ToolCall, ToolDefinition, ToolResult, Usage, VerificationResult,
+    AgentMode, AgentRole, AgentState, ChatRequest, ChatResponse, Checkpoint, ContextReport,
+    Message, ModelProfile, Plan, PlanStatus, Role, RunReport, SessionState, StateMachine, TaskKind,
+    ToolCall, ToolDefinition, ToolResult, Usage, VerificationResult,
 };
 use tv_core::policy::WorkspacePolicy;
 use tv_core::token::{self, ContextBudget, ContextInput};
@@ -154,12 +155,10 @@ impl AgentRuntime {
                 "no models configured. Add a provider with `tv provider add` and discover models with `tv model discover`, or define [[models]] in config.toml".into(),
             ));
         }
-        let router = Router::new(registry.models.clone(), options.config.routing.strategy);
-        let memory = MemoryStore::open(&options.paths.database)?.with_ann_config(
-            options.config.memory.ann_clusters,
-            options.config.memory.ann_probe,
-        );
-        let integrations = Integrations::from_config(&options.config.integrations);
+        let router = Router::new(registry.models.clone(), config.routing.strategy);
+        let memory = MemoryStore::open(&paths.database)?
+            .with_ann_config(config.memory.ann_clusters, config.memory.ann_probe);
+        let integrations = Integrations::from_config(&config.integrations);
         let skill_dirs = [
             paths.skills.clone(),
             workspace.join(".tv").join("skills"),
@@ -167,11 +166,23 @@ impl AgentRuntime {
         ];
         let skills = Arc::new(SkillRegistry::load_dirs(&skill_dirs)?);
         let mut tools = ToolRegistry::builtin();
-        let (mcp_tools, mcp_names, mcp_results) =
-            mcp::connect_servers(&options.config.mcp_servers).await;
+        let (mcp_tools, mcp_names, mcp_results) = mcp::connect_servers(&config.mcp_servers).await;
         for tool in mcp_tools {
             tools.register(tool);
         }
+        let mcp_results = if plugins.is_empty() {
+            mcp_results
+        } else {
+            let mut results = vec![(
+                "plugins".to_string(),
+                Ok(format!(
+                    "{} plugin manifest(s) loaded",
+                    plugins.list().len()
+                )),
+            )];
+            results.extend(mcp_results);
+            results
+        };
         let mut tool_allowlist = profile.tools.clone();
         if !tool_allowlist.is_empty() {
             tool_allowlist.extend(mcp_names);
@@ -301,10 +312,34 @@ impl AgentRuntime {
         policy.denied_commands = self.config.security.denied_commands.clone();
         let sandbox_policy = crate::sandbox::SandboxPolicy::from(&self.config.security);
 
-        let system = self.system_prompt(&task, mode);
-        let mut tools = self.tools.definitions(&self.tool_allowlist);
-        let mut tool_call_counts: BTreeMap<String, usize> = BTreeMap::new();
-        let memory_notes = self.retrieve_memories(&task).await;
+        let mut plan = options.plan.clone();
+        if plan.is_none() {
+            plan = match &options.plan_id {
+                Some(id) => Some(
+                    self.memory
+                        .get_plan(id)?
+                        .ok_or_else(|| TvError::NotFound(format!("plan `{id}`")))?,
+                ),
+                None if options.resume.is_some() || options.session_id.is_some() => self
+                    .memory
+                    .latest_plan(&self.workspace.display().to_string())?,
+                None => None,
+            };
+        }
+        if plan.as_ref().is_some_and(|plan| {
+            plan.session_id != session_id || plan.status == PlanStatus::Completed
+        }) {
+            plan = None;
+        }
+        let plan_state = PlanState::new(
+            session_id.clone(),
+            self.workspace.clone(),
+            self.memory.clone(),
+        );
+        let attached_plan = plan.is_some();
+        plan_state.set(plan.clone())?;
+
+        let mut tools_allow = self.tool_allowlist.clone();
         let mut model = match options.model.as_deref() {
             Some(want) => self.resolve_model(want)?,
             None => self.select_model(&task, mode, &conversation, &tools_allow, &self.profile)?,
@@ -379,7 +414,125 @@ impl AgentRuntime {
                 if weak { " compact" } else { "" }
             ),
         });
+        if let Some(plan) = &plan {
+            warnings.push(format!(
+                "attached plan `{}` ({}); {}",
+                plan.id,
+                plan.goal,
+                plan.completion_report()
+            ));
+        }
+        self.persist_session(&session_id, session_created_at, "running", &conversation)?;
+        self.run_hook(&hooks, "session-start", None, &mut warnings, &mut events)
+            .await?;
+        if self
+            .run_hook(
+                &hooks,
+                "user-prompt-submit",
+                None,
+                &mut warnings,
+                &mut events,
+            )
+            .await?
+        {
+            let report = self
+                .finish_run(
+                    RunReportSeed {
+                        run_id,
+                        session_id,
+                        status: "cancelled".to_string(),
+                        mode,
+                        task,
+                        answer: String::new(),
+                        model,
+                        usage: Usage::default(),
+                        iterations: 0,
+                        tool_calls: 0,
+                        tool_names: Vec::new(),
+                        states: machine.history.clone(),
+                        plan_id: None,
+                        warnings,
+                        verification: Vec::new(),
+                        context: ContextReport::default(),
+                        started_at,
+                        error: Some("cancelled by user-prompt-submit hook".into()),
+                    },
+                    session_created_at,
+                    &conversation,
+                    &mut events,
+                )
+                .await?;
+            return Ok(report);
+        }
 
+        let complex_task = attached_plan
+            || (options.auto_plan.unwrap_or(self.config.execution.auto_plan)
+                && needs_plan(&task, mode, &self.profile_name));
+        if complex_task || mode == AgentMode::Plan {
+            let _ = machine.transition(AgentState::Planning);
+            if self
+                .run_hook(&hooks, "before-plan", None, &mut warnings, &mut events)
+                .await?
+            {
+                warnings.push("before-plan hook requested that planning not continue".into());
+            }
+            events.push(RunEvent::State {
+                state: AgentState::Planning.label().into(),
+            });
+        } else {
+            let _ = machine.transition(AgentState::Executing);
+            events.push(RunEvent::State {
+                state: AgentState::Executing.label().into(),
+            });
+        }
+
+        let tool_context = ToolContext {
+            workspace: self.workspace.clone(),
+            policy: policy.clone(),
+            integrations: self.integrations.clone(),
+            memory: self.memory.clone(),
+            skills: self.skills.clone(),
+            sandbox: sandbox_policy.clone(),
+            plan: plan_state.clone(),
+            lsp: LspManager::new(self.workspace.clone(), self.config.lsp.clone()),
+            subagents,
+            delegations_left: Arc::new(AtomicU32::new(self.config.execution.max_delegations)),
+            journal: Some(FileJournal::new(
+                self.memory.clone(),
+                run_id.clone(),
+                session_id.clone(),
+            )),
+            mcp_servers: self.config.mcp_servers.clone(),
+        };
+
+        let mut system = self.system_prompt(&task, mode, weak, &tools);
+        if let Some(plan) = plan_state.current() {
+            system.push_str(&format!(
+                "Attached durable plan `{}` (rev {}, {}): {}\n{}\n\n",
+                plan.id,
+                plan.revision,
+                plan.completion_report(),
+                plan.goal,
+                plan.tasks
+                    .iter()
+                    .map(|task| format!(
+                        "- [{}] {} ({}){}",
+                        task.status.label(),
+                        task.title,
+                        task.id,
+                        if task.acceptance.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" acceptance: {}", task.acceptance.join("; "))
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        let mut tool_call_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let memory_notes = self.retrieve_memories(&task).await;
+        let mut escalations = 0u32;
         let mut total_usage = Usage::default();
         let mut tool_names = Vec::new();
         let mut last_context = ContextReport::default();
@@ -464,6 +617,51 @@ impl AgentRuntime {
                         break;
                     }
                 };
+            let pressure = pack.used_tokens as f32 / pack.budget_tokens.max(1) as f32;
+            if !compacted
+                && self.config.context.compact_history
+                && conversation.len() > 8
+                && (pressure >= self.config.context.compaction_threshold
+                    || pack.dropped_messages > 0)
+            {
+                match self.summarize_messages(&model, &conversation).await {
+                    Ok(summary) => {
+                        let tail = normalize_conversation(&conversation)
+                            .into_iter()
+                            .rev()
+                            .take(4)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>();
+                        conversation = vec![Message::assistant(format!(
+                            "Compacted summary of earlier work:\n\n{}",
+                            tv_core::util::truncate_chars(&summary, 10_000)
+                        ))];
+                        conversation.extend(tail);
+                        compacted = true;
+                        warnings
+                            .push("compacted conversation history after context pressure".into());
+                        events.push(RunEvent::State {
+                            state: "compacting".into(),
+                        });
+                        if let Ok(refreshed) = self.build_context(
+                            &system,
+                            &conversation,
+                            &tools,
+                            &model,
+                            &memory_notes,
+                        ) {
+                            pack = refreshed;
+                        }
+                    }
+                    Err(error) => {
+                        warnings.push(format!(
+                            "context compaction failed; continuing with trimmed history: {error}"
+                        ));
+                    }
+                }
+            }
             last_context = ContextReport {
                 used_tokens: pack.used_tokens,
                 budget_tokens: pack.budget_tokens,
@@ -484,7 +682,7 @@ impl AgentRuntime {
                 max_tokens: Some(model.max_output_tokens.min(if weak { 2048 } else { 8192 })),
                 response_format: None,
                 stream: false,
-                prompt_cache: self.config.context.prompt_cache,
+                prompt_cache: self.config.context.prompt_cache && model.capabilities.prompt_caching,
             };
             let mut response = None;
             let mut last_error = None;
@@ -509,9 +707,17 @@ impl AgentRuntime {
                         events.push(RunEvent::Error {
                             message: provider_error.to_string(),
                         });
-                        if attempt < self.config.execution.max_retries {
-                            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1)))
-                                .await;
+                        let _ = self
+                            .run_hook(&hooks, "on-error", None, &mut warnings, &mut events)
+                            .await;
+                        if attempt < self.config.execution.max_retries && retryable(&provider_error)
+                        {
+                            tokio::time::sleep(Duration::from_millis(
+                                250 * (attempt as u64 + 1).pow(2),
+                            ))
+                            .await;
+                        } else {
+                            break;
                         }
                     }
                 }
@@ -631,19 +837,44 @@ impl AgentRuntime {
                         AgentMode::Plan | AgentMode::Review | AgentMode::Research
                     )
                 {
-                    let results = run_verification(
-                        &verification_commands,
-                        &self.workspace,
-                        &tool_context.sandbox,
-                    )
-                    .await;
-                    let failed = results.iter().any(|result| !result.success);
-                    for result in &results {
-                        events.push(RunEvent::Verification {
-                            command: result.command.clone(),
-                            success: result.success,
-                            exit_code: result.exit_code,
-                        });
+                    if self
+                        .run_hook(&hooks, "before-verify", None, &mut warnings, &mut events)
+                        .await?
+                    {
+                        warnings.push("before-verify hook blocked verification".into());
+                    } else {
+                        let results = run_verification(
+                            &verification_commands,
+                            &self.workspace,
+                            &sandbox_policy,
+                        )
+                        .await;
+                        let failed = results.iter().any(|result| !result.success);
+                        for result in &results {
+                            events.push(RunEvent::Verification {
+                                command: result.command.clone(),
+                                success: result.success,
+                                exit_code: result.exit_code,
+                            });
+                        }
+                        self.run_hook(&hooks, "after-verify", None, &mut warnings, &mut events)
+                            .await?;
+                        verification.extend(results);
+                        if failed
+                            && verification_rounds < self.config.execution.max_verification_rounds
+                        {
+                            verification_rounds += 1;
+                            conversation.push(Message::user(
+                                "Verification failed. Inspect the failure output, fix the root cause, and run the relevant checks again before claiming completion.",
+                            ));
+                            let _ = machine.transition(AgentState::Recovering);
+                            let _ = machine.transition(AgentState::Executing);
+                            continue;
+                        }
+                        if failed {
+                            status = "verification_failed".into();
+                            let _ = machine.transition(AgentState::Failed);
+                        }
                     }
                 }
                 if status == "completed" {
@@ -692,6 +923,41 @@ impl AgentRuntime {
                     error = Some(budget_error.to_string());
                     events.push(RunEvent::Error {
                         message: budget_error.to_string(),
+                    });
+                    let _ = machine.transition(AgentState::Failed);
+                    break;
+                }
+                if let Some(definition) = self.tools.get(&call.name).filter(|_| {
+                    tools_allow.is_empty() || tools_allow.iter().any(|name| name == &call.name)
+                }) {
+                    let definition = definition.definition();
+                    if let Err(errors) =
+                        crate::validate::validate(&definition.parameters, &call.arguments)
+                    {
+                        let content = format!(
+                            "Invalid arguments for `{}`; nothing was executed. Fix these fields and retry:\n{}",
+                            call.name,
+                            errors.join("\n")
+                        );
+                        events.push(RunEvent::ToolResult {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            ok: false,
+                            output: content.clone(),
+                        });
+                        conversation.push(Message::tool(call.id, content));
+                        continue;
+                    }
+                } else {
+                    let content = format!(
+                        "Tool `{}` is not available to the `{}` profile. Use the listed tools or finish the task.",
+                        call.name, self.profile_name
+                    );
+                    events.push(RunEvent::ToolResult {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        ok: false,
+                        output: content.clone(),
                     });
                     conversation.push(Message::tool(call.id, content));
                     continue;
@@ -1071,19 +1337,39 @@ impl AgentRuntime {
             .map(|warning| redact(warning))
             .collect();
         self.memory.save_run(&stored_report)?;
-        let session = SessionState {
-            id: session_id,
-            workspace: self.workspace.display().to_string(),
-            profile: self.profile_name.clone(),
-            status: status.clone(),
-            created_at: started_at,
-            updated_at: finished_at,
-            messages: normalize_conversation(&conversation)
-                .into_iter()
-                .map(redact_message)
-                .collect(),
-        };
-        self.memory.save_session(&session)?;
+        if status == "completed" {
+            if let Some(plan_id) = &report.plan_id {
+                if let Ok(Some(plan)) = self.memory.get_plan(plan_id) {
+                    if plan.status == PlanStatus::Completed && !plan.tasks.is_empty() {
+                        let project = self.workspace.file_name().and_then(|value| value.to_str());
+                        let content = format!(
+                            "Completed: {} ({}). Result: {}",
+                            plan.goal,
+                            plan.completion_report(),
+                            tv_core::util::truncate_chars(&answer, 400)
+                        );
+                        let existing = self
+                            .memory
+                            .search_memories(project, &plan.goal, 5)
+                            .unwrap_or_default();
+                        if !existing
+                            .iter()
+                            .any(|record| record.content.trim() == content.trim())
+                        {
+                            let _ = self.memory.add_memory(
+                                project,
+                                "solution",
+                                &content,
+                                "agent-run",
+                                0.6,
+                                &["completed-plan".to_string(), model.id.clone()],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.persist_session(&session_id, session_created_at, &status, conversation)?;
         events.flush(&task).await;
         info!(run_id = %run_id, status = %status, iterations, "agent run finished");
         Ok(report)
@@ -1491,6 +1777,82 @@ impl AgentRuntime {
             .collect()
     }
 
+    fn fallback_models(&self, current: &ModelProfile) -> Vec<ModelProfile> {
+        let mut models = self
+            .registry
+            .models
+            .iter()
+            .filter(|model| model.key() != current.key())
+            .cloned()
+            .collect::<Vec<_>>();
+        // Prefer a different provider first, then reliability and lower cost.
+        models.sort_by(|left, right| {
+            let provider =
+                (left.provider == current.provider).cmp(&(right.provider == current.provider));
+            provider
+                .then_with(|| {
+                    right
+                        .reliability
+                        .unwrap_or(0.5)
+                        .total_cmp(&left.reliability.unwrap_or(0.5))
+                })
+                .then_with(|| {
+                    let cost = |model: &ModelProfile| {
+                        model.input_cost_per_million.unwrap_or(0.0)
+                            + model.output_cost_per_million.unwrap_or(0.0)
+                    };
+                    cost(left).total_cmp(&cost(right))
+                })
+        });
+        models.truncate(2);
+        models
+    }
+
+    async fn summarize_messages(
+        &self,
+        model: &ModelProfile,
+        conversation: &[Message],
+    ) -> TvResult<String> {
+        let provider = self.registry.provider(&model.provider)?;
+        let mut transcript = String::new();
+        for message in conversation {
+            let role = match message.role {
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+                Role::System => "system",
+            };
+            transcript.push_str(&format!(
+                "[{role}] {}\n",
+                tv_core::util::truncate_chars(&message.content, 2_500)
+            ));
+        }
+        let response = provider
+            .chat(ChatRequest {
+                model: model.id.clone(),
+                messages: vec![
+                    Message::system(
+                        "Compress this engineering conversation. Preserve the objective, decisions, completed work, current state, unresolved errors, exact file paths, verification results and remaining work. Drop repetition and raw tool noise. Output only the summary.",
+                    ),
+                    Message::user(tv_core::util::truncate_chars(&transcript, 48_000)),
+                ],
+                tools: Vec::new(),
+                temperature: Some(0.1),
+                max_tokens: Some(1_200),
+                response_format: None,
+                stream: false,
+                prompt_cache: false,
+            })
+            .await?;
+        let summary = response.message.content.trim().to_string();
+        if summary.is_empty() {
+            return Err(TvError::Provider(
+                "summarizer returned an empty summary".into(),
+            ));
+        }
+        Ok(summary)
+    }
+
     fn build_context(
         &self,
         system: &str,
@@ -1614,6 +1976,187 @@ impl AgentRuntime {
         result.content = tv_core::util::truncate_chars(&redact(&result.content), 100_000);
         Ok(result)
     }
+}
+
+struct RunReportSeed {
+    run_id: String,
+    session_id: String,
+    status: String,
+    mode: AgentMode,
+    task: String,
+    answer: String,
+    model: ModelProfile,
+    usage: Usage,
+    iterations: u32,
+    tool_calls: u32,
+    tool_names: Vec<String>,
+    states: Vec<AgentState>,
+    plan_id: Option<String>,
+    warnings: Vec<String>,
+    verification: Vec<VerificationResult>,
+    context: ContextReport,
+    started_at: chrono::DateTime<Utc>,
+    error: Option<String>,
+}
+
+fn infer_role(mode: AgentMode, profile: &tv_core::config::AgentProfile, name: &str) -> AgentRole {
+    if let Some(role) = profile.role.as_deref().and_then(AgentRole::parse) {
+        return role;
+    }
+    match mode {
+        AgentMode::Plan => AgentRole::Planner,
+        AgentMode::Review => AgentRole::Reviewer,
+        AgentMode::Research => AgentRole::Explorer,
+        _ => match name {
+            "explorer" => AgentRole::Explorer,
+            "reviewer" => AgentRole::Reviewer,
+            "architect" | "planner" => AgentRole::Planner,
+            "debugger" => AgentRole::Debugger,
+            "summarizer" => AgentRole::Summarizer,
+            "fast" => AgentRole::Fast,
+            "security" => AgentRole::Reviewer,
+            _ => AgentRole::Default,
+        },
+    }
+}
+
+/// Small local models need fewer choices and terser instructions. This is a
+/// deterministic capability decision, not a quality judgement about the model.
+fn is_weak_model(model: &ModelProfile) -> bool {
+    if !model.local {
+        return false;
+    }
+    let id = model.id.to_ascii_lowercase();
+    model.context_window <= 16_384
+        || id.contains("1.5b")
+        || id.contains("1.7b")
+        || id.contains("2b")
+        || id.contains("3b")
+        || id.contains("7b")
+        || id.contains("8b")
+        || id.contains("small")
+        || id.contains("mini")
+        || id.contains("tiny")
+}
+
+/// Compact tool set for weak models: enough to inspect, edit, verify and keep a
+/// plan, without dozens of overlapping choices.
+fn essential_tools(allowed: &[String]) -> Vec<String> {
+    const ESSENTIAL: &[&str] = &[
+        "read_file",
+        "search_text",
+        "list_dir",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "git_diff",
+        "git_status",
+        "update_plan",
+        "task_update",
+        "task_list",
+        "lsp_diagnostics",
+    ];
+    let filtered: Vec<String> = ESSENTIAL
+        .iter()
+        .filter(|name| allowed.is_empty() || allowed.iter().any(|item| item == *name))
+        .map(|name| name.to_string())
+        .collect();
+    if filtered.is_empty() {
+        allowed.to_vec()
+    } else {
+        filtered
+    }
+}
+
+fn needs_plan(task: &str, mode: AgentMode, profile: &str) -> bool {
+    if matches!(mode, AgentMode::Plan | AgentMode::SpecDriven) {
+        return true;
+    }
+    if profile == "explorer"
+        || profile == "fast"
+        || profile == "summarizer"
+        || profile == "reviewer"
+        || profile == "researcher"
+    {
+        return false;
+    }
+    let words = task.split_whitespace().count();
+    let lower = task.to_ascii_lowercase();
+    words >= 40
+        || [
+            "refactor",
+            "migrat",
+            "architecture",
+            "security",
+            "multi-",
+            "end-to-end",
+            "authentication",
+            "authorization",
+            "database schema",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn cancelled(flag: Option<&Arc<AtomicBool>>) -> bool {
+    flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn retryable(error: &TvError) -> bool {
+    match error {
+        TvError::Provider(message) => {
+            let message = message.to_ascii_lowercase();
+            message.contains("429")
+                || message.contains("rate limit")
+                || message.contains("timeout")
+                || message.contains("timed out")
+                || message.contains("502")
+                || message.contains("503")
+                || message.contains("504")
+                || message.contains("connection")
+                || message.contains("temporarily")
+        }
+        TvError::Io(_) => true,
+        _ => false,
+    }
+}
+
+fn is_file_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file" | "edit_file" | "edit_lines" | "apply_patch" | "move_file" | "delete_file"
+    )
+}
+
+fn discover_verification(workspace: &Path) -> Vec<String> {
+    if workspace.join("Cargo.toml").exists() {
+        return vec!["cargo check --workspace --all-targets".into()];
+    }
+    if let Ok(package) = std::fs::read_to_string(workspace.join("package.json")) {
+        if let Ok(value) = serde_json::from_str::<Value>(&package) {
+            if let Some(scripts) = value.get("scripts").and_then(Value::as_object) {
+                let runner = if workspace.join("pnpm-lock.yaml").exists() {
+                    "pnpm"
+                } else if workspace.join("yarn.lock").exists() {
+                    "yarn"
+                } else {
+                    "npm"
+                };
+                for name in ["typecheck", "check", "lint", "test"] {
+                    if scripts.contains_key(name) {
+                        return vec![format!("{runner} run {name}")];
+                    }
+                }
+            }
+        }
+    }
+    if workspace.join("pyproject.toml").exists() || workspace.join("pytest.ini").exists() {
+        return vec!["python -m pytest -q".into()];
+    }
+    if workspace.join("go.mod").exists() {
+        return vec!["go build ./...".into()];
+    }
+    Vec::new()
 }
 
 fn infer_task(task: &str, mode: AgentMode, profile: &str) -> TaskKind {

@@ -143,6 +143,59 @@ async fn execute(cli: Cli) -> TvResult<i32> {
         }
         Some(Command::Agent { command }) => agent_command(command, &config_path, &cwd, json),
         Some(Command::Run(args)) => run_command(args, None, &config_path, &paths, &cwd, json).await,
+        Some(Command::Tasks { command }) => task_command(command, &paths, &cwd, json),
+        Some(Command::Tools) => {
+            let tools = tv_runtime::ToolRegistry::builtin();
+            let definitions = tools.definitions(&[]);
+            if json {
+                print_json(&definitions)?;
+            } else {
+                for tool in definitions {
+                    println!("{:<20} {}", tool.name, tool.description);
+                }
+            }
+            Ok(0)
+        }
+        Some(Command::Review(args)) => review_command(args, &config_path, &paths, &cwd, json).await,
+        Some(Command::Diff(args)) => diff_command(args, &cwd).await,
+        Some(Command::Undo(args)) => undo_command(args, &paths, &cwd),
+        Some(Command::Resume(args)) => resume_command(args, &config_path, &paths, &cwd, json).await,
+        Some(Command::Export { session, output }) => {
+            export_command(session.as_deref(), output.as_deref(), &paths, json)
+        }
+        Some(Command::Hooks) => {
+            let config = load_merged(&config_path, &cwd)?;
+            if json {
+                print_json(&config.hooks)?;
+            } else if config.hooks.hooks.is_empty() {
+                println!("no hooks configured (add [[hooks]] entries to config.toml)");
+            } else {
+                for hook in &config.hooks.hooks {
+                    println!(
+                        "{:<20} enabled={} failure={:?} timeout={}s  {}",
+                        hook.event, hook.enabled, hook.failure, hook.timeout_seconds, hook.command
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Some(Command::Plugins { command }) => plugin_command(command, &paths, json),
+        Some(Command::Lsp) => {
+            let config = load_merged(&config_path, &cwd)?;
+            let report = tv_runtime::lsp::availability(&cwd, &config.lsp);
+            if json {
+                print_json(&report)?;
+            } else {
+                for (extension, server) in report {
+                    println!("{extension:<5} {server}");
+                }
+            }
+            Ok(0)
+        }
+        Some(Command::Restore {
+            session,
+            checkpoint,
+        }) => restore_command(&session, checkpoint.as_deref(), &paths, json),
         Some(Command::Plan(args)) => {
             run_command(
                 args,
@@ -588,6 +641,20 @@ async fn eval_suite(
                 {
                     failures.push("verification did not succeed".into());
                 }
+                for file in &case.expect.files_contain {
+                    let path = case_workspace.join(&file.path);
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) if text.contains(&file.contains) => {}
+                        Ok(_) => failures.push(format!(
+                            "{} does not contain `{}`",
+                            file.path.display(),
+                            file.contains
+                        )),
+                        Err(error) => {
+                            failures.push(format!("cannot read {}: {error}", file.path.display()))
+                        }
+                    }
+                }
                 json!({
                     "name": case.name,
                     "passed": failures.is_empty(),
@@ -652,6 +719,17 @@ fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
         .count();
     let model_count = config.models.len();
     let credentials = paths.credentials.exists();
+    let schema_version = memory
+        .as_ref()
+        .ok()
+        .and_then(|store| store.schema_version().ok());
+    let plans = memory
+        .as_ref()
+        .ok()
+        .and_then(|store| store.list_plans(None, 100).ok())
+        .map(|plans| plans.len())
+        .unwrap_or(0);
+    let lsp = tv_runtime::lsp::availability(&config.workspace_path(), &config.lsp);
     let checks = json!({
         "version": tv_core::VERSION,
         "config": config_path_display(paths),
@@ -829,6 +907,27 @@ fn status(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
                 .join(", ")
         );
         println!("memory records: {}", value["memory_records"]);
+        if let Some(usage) = value["usage"].as_object() {
+            println!(
+                "usage: {} runs, {} in / {} out tokens, ${:.6}",
+                usage
+                    .get("runs")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                usage
+                    .get("input_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                usage
+                    .get("output_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                usage
+                    .get("cost_usd")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0)
+            );
+        }
         println!("recent runs:");
         for run in &runs {
             println!(
@@ -1267,11 +1366,211 @@ async fn chat_command(
         if task.is_empty() {
             continue;
         }
-        if task == "/exit" || task == "/quit" {
-            break;
-        }
-        if task == "/help" {
-            println!("/exit, /quit  leave chat\n/help        show this help\nAny other input runs one task in the current session.");
+        if let Some(command) = task.strip_prefix('/') {
+            let (name, rest) = command
+                .split_once(char::is_whitespace)
+                .map(|(name, rest)| (name, rest.trim()))
+                .unwrap_or((command, ""));
+            match name {
+                "exit" | "quit" => break,
+                "help" => {
+                    println!(
+                        "/exit, /quit          leave chat\n\
+                         /new                  start a new session\n\
+                         /sessions             recent sessions\n\
+                         /resume <id>          continue a session\n\
+                         /model <key>          pin a model for this chat\n\
+                         /models               list configured models\n\
+                         /plan | /build        read-only plan or build mode for the next task\n\
+                         /tasks                durable plans for this workspace\n\
+                         /context              context usage of the last run\n\
+                         /compact              summarize the current session\n\
+                         /diff                 workspace Git diff\n\
+                         /tools                tools available to this profile\n\
+                         /skills               installed skills\n\
+                         /mcp                  MCP server status\n\
+                         /permissions          active security policy\n\
+                         /export [path]        export the current session as JSON\n\
+                         /doctor               configuration diagnostics\n\
+                         /status               workspace, profile, session, model"
+                    );
+                }
+                "new" => {
+                    session = None;
+                    println!("new session");
+                }
+                "sessions" => {
+                    for item in runtime.sessions(20)? {
+                        println!(
+                            "{}  {}  {}  {}  {} msg",
+                            item.id,
+                            item.updated_at.to_rfc3339(),
+                            item.status,
+                            item.profile,
+                            item.messages.len()
+                        );
+                    }
+                }
+                "resume" => {
+                    if rest.is_empty() {
+                        println!("usage: /resume <session-id>");
+                    } else if runtime.session(rest)?.is_some() {
+                        session = Some(rest.to_string());
+                        println!("continuing session {rest}");
+                    } else {
+                        println!("session `{rest}` not found");
+                    }
+                }
+                "model" => {
+                    if rest.is_empty() {
+                        println!(
+                            "current model: {}",
+                            selected_model.as_deref().unwrap_or("(routing)")
+                        );
+                    } else if runtime.models().iter().any(|model| {
+                        model.key().eq_ignore_ascii_case(rest)
+                            || model.id.eq_ignore_ascii_case(rest)
+                            || format!("{}/{}", model.provider, model.id).eq_ignore_ascii_case(rest)
+                    }) {
+                        selected_model = Some(rest.to_string());
+                        println!("pinned model {rest}");
+                    } else {
+                        println!("unknown model `{rest}`; use /models");
+                    }
+                }
+                "models" => {
+                    for model in runtime.models() {
+                        println!(
+                            "{:<45} ctx {:<7} tools={} local={}",
+                            model.key(),
+                            model.context_window,
+                            model.capabilities.tools,
+                            model.local
+                        );
+                    }
+                }
+                "plan" => {
+                    mode = Some(AgentMode::Plan);
+                    println!("next task runs read-only in plan mode");
+                }
+                "build" => {
+                    mode = Some(AgentMode::Autonomous);
+                    println!("next task runs in build mode");
+                }
+                "tasks" => {
+                    let memory = MemoryStore::open(&paths.database)?;
+                    let workspace = runtime.workspace().display().to_string();
+                    let plans = memory.list_plans(Some(&workspace), 10)?;
+                    if plans.is_empty() {
+                        println!("no durable plans for this workspace");
+                    }
+                    for plan in plans {
+                        println!(
+                            "{} [{}] {} - {}",
+                            plan.id,
+                            plan.status.label(),
+                            plan.completion_report(),
+                            plan.goal
+                        );
+                        for task in &plan.tasks {
+                            println!("  [{}] {} ({})", task.status.label(), task.title, task.id);
+                        }
+                    }
+                }
+                "context" => match &last_context {
+                    Some(context) => println!(
+                        "{}/{} tokens, {} dropped\n{}",
+                        context.used_tokens,
+                        context.budget_tokens,
+                        context.dropped_messages,
+                        context
+                            .sections
+                            .iter()
+                            .map(|(name, tokens)| format!("{name}: {tokens}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
+                    None => println!("no run in this session yet"),
+                },
+                "compact" => match &session {
+                    Some(id) => {
+                        let (before, after) = runtime.compact_session(id).await?;
+                        println!("compacted {before} messages into {after}");
+                    }
+                    None => println!("no persisted session to compact"),
+                },
+                "diff" => {
+                    let output = tokio::process::Command::new("git")
+                        .args(["diff", "--stat"])
+                        .current_dir(runtime.workspace())
+                        .output()
+                        .await
+                        .map_err(|error| TvError::Tool(format!("git unavailable: {error}")))?;
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    println!(
+                        "{}",
+                        if text.trim().is_empty() {
+                            "working tree is clean"
+                        } else {
+                            text.trim()
+                        }
+                    );
+                }
+                "tools" => {
+                    let mut names = runtime.tool_names();
+                    names.sort();
+                    println!("{}", names.join("\n"));
+                }
+                "skills" => {
+                    let registry = SkillRegistry::load_dirs(std::slice::from_ref(&paths.skills))?;
+                    for skill in registry.list() {
+                        println!("{:<24} {}", skill.name, skill.description);
+                    }
+                }
+                "mcp" => {
+                    if runtime.mcp_status().is_empty() {
+                        println!("no MCP servers configured");
+                    }
+                    for (name, status) in runtime.mcp_status() {
+                        println!("{name}: {status}");
+                    }
+                }
+                "permissions" => {
+                    println!("{}", toml::to_string_pretty(&runtime.config().security)?);
+                }
+                "export" => {
+                    let memory = MemoryStore::open(&paths.database)?;
+                    let payload = match &session {
+                        Some(id) => serde_json::to_value(
+                            memory
+                                .get_session(id)?
+                                .ok_or_else(|| TvError::NotFound(format!("session `{id}`")))?,
+                        )?,
+                        None => serde_json::to_value(memory.list_sessions(20)?)?,
+                    };
+                    let text = serde_json::to_string_pretty(&payload)?;
+                    if rest.is_empty() {
+                        println!("{text}");
+                    } else {
+                        std::fs::write(rest, text)?;
+                        println!("exported to {rest}");
+                    }
+                }
+                "doctor" => {
+                    doctor(runtime.config(), paths, false)?;
+                }
+                "status" => {
+                    println!(
+                        "workspace: {}\nprofile: {}\nsession: {}\nmodel: {}\nmode: {}",
+                        runtime.workspace().display(),
+                        runtime.profile_name(),
+                        session.as_deref().unwrap_or("(new)"),
+                        selected_model.as_deref().unwrap_or("(routing)"),
+                        mode.map(AgentMode::label).unwrap_or("default")
+                    );
+                }
+                other => println!("unknown command `/{other}`; try /help"),
+            }
             continue;
         }
         let mut options = RunOptions::new(task);
@@ -1349,6 +1648,529 @@ fn render_report(report: &RunReport, json_output: bool, streamed: bool) -> TvRes
         println!("\nerror: {error}");
     }
     Ok(())
+}
+
+fn plugin_command(
+    command: Option<PluginCommand>,
+    paths: &Paths,
+    json_output: bool,
+) -> TvResult<i32> {
+    let root = paths.data.join("plugins");
+    match command.unwrap_or(PluginCommand::List) {
+        PluginCommand::List => {
+            let registry = tv_runtime::PluginRegistry::discover(std::slice::from_ref(&root))?;
+            if json_output {
+                print_json(&registry.list())?;
+            } else if registry.is_empty() {
+                println!("no plugins installed; `tv plugins install <dir>`");
+            } else {
+                for plugin in registry.list() {
+                    let manifest = &plugin.manifest;
+                    println!(
+                        "{:<20} {:<8} {:<4} {}",
+                        manifest.name,
+                        manifest.version,
+                        if manifest.enabled { "on" } else { "off" },
+                        if manifest.command.is_some() {
+                            format!("stdio {}", manifest.command.as_deref().unwrap_or(""))
+                        } else {
+                            format!("http {}", manifest.url.as_deref().unwrap_or(""))
+                        }
+                    );
+                    if !manifest.description.is_empty() {
+                        println!("  {}", manifest.description);
+                    }
+                }
+            }
+            Ok(0)
+        }
+        PluginCommand::Install {
+            source,
+            git,
+            reference,
+            sha256,
+            public_key,
+            force,
+        } => {
+            std::fs::create_dir_all(&root)?;
+            let installed = tv_runtime::plugins::install(
+                &root,
+                &tv_runtime::plugins::InstallOptions {
+                    source,
+                    git,
+                    reference,
+                    expected_sha256: sha256,
+                    public_key,
+                    force,
+                },
+            )?;
+            if json_output {
+                print_json(&installed)?;
+            } else {
+                println!(
+                    "installed plugin {} at {}{}",
+                    installed.name,
+                    installed.directory.display(),
+                    if installed.signed {
+                        " (signature verified)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(0)
+        }
+        PluginCommand::Update { name } => {
+            let updated = tv_runtime::plugins::update(&root, &name)?;
+            if json_output {
+                print_json(&updated)?;
+            } else {
+                println!(
+                    "updated plugin {} at {}",
+                    updated.name,
+                    updated.directory.display()
+                );
+            }
+            Ok(0)
+        }
+        PluginCommand::Remove { name, yes } => {
+            if !yes {
+                return Err(TvError::Config(
+                    "plugin removal is destructive; pass --yes to delete the plugin directory"
+                        .into(),
+                ));
+            }
+            let directory = tv_runtime::plugins::remove(&root, &name)?;
+            if json_output {
+                print_json(&serde_json::json!({"removed": name, "directory": directory}))?;
+            } else {
+                println!("removed plugin {name} from {}", directory.display());
+            }
+            Ok(0)
+        }
+        PluginCommand::Validate {
+            path,
+            public_key,
+            signature,
+        } => {
+            let manifest_path = if path.is_dir() {
+                path.join("plugin.toml")
+            } else {
+                path.clone()
+            };
+            let bytes = std::fs::read(&manifest_path)?;
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| TvError::Config("plugin.toml must be UTF-8".into()))?;
+            let manifest: tv_runtime::PluginManifest = toml::from_str(&text)?;
+            tv_runtime::plugins::validate_manifest(&manifest, &manifest_path)?;
+            if let Some(ref public_key) = public_key {
+                let signature_path = signature.unwrap_or_else(|| {
+                    manifest_path
+                        .parent()
+                        .map(|parent| parent.join("plugin.toml.sig"))
+                        .unwrap_or_else(|| PathBuf::from("plugin.toml.sig"))
+                });
+                let signature = std::fs::read_to_string(&signature_path)?;
+                tv_runtime::plugins::verify_manifest_signature(
+                    &bytes,
+                    signature.trim(),
+                    public_key,
+                )?;
+            }
+            if json_output {
+                print_json(&serde_json::json!({
+                    "valid": true,
+                    "manifest": manifest_path,
+                    "name": manifest.name,
+                    "signed": !public_key.is_none()
+                }))?;
+            } else {
+                println!(
+                    "plugin {} is valid{}",
+                    manifest.name,
+                    if public_key.is_some() {
+                        " and its signature verified"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn task_command(
+    command: TaskCommand,
+    paths: &Paths,
+    cwd: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    let memory = MemoryStore::open(&paths.database)?;
+    let workspace = cwd
+        .canonicalize()
+        .unwrap_or_else(|_| cwd.to_path_buf())
+        .display()
+        .to_string();
+    match command {
+        TaskCommand::List { all, limit } => {
+            let plans = memory.list_plans(if all { None } else { Some(&workspace) }, limit)?;
+            if json_output {
+                print_json(&plans)?;
+            } else if plans.is_empty() {
+                println!("no durable plans for {workspace}");
+            } else {
+                for plan in plans {
+                    println!(
+                        "{}  [{}]  {}  ({} rev {})",
+                        plan.id,
+                        plan.status.label(),
+                        plan.completion_report(),
+                        plan.goal,
+                        plan.revision
+                    );
+                }
+            }
+            Ok(0)
+        }
+        TaskCommand::Show { id } => {
+            let plan = memory
+                .get_plan(&id)?
+                .ok_or_else(|| TvError::NotFound(format!("plan `{id}`")))?;
+            if json_output {
+                print_json(&plan)?;
+            } else {
+                println!(
+                    "plan {} [{}] rev {}",
+                    plan.id,
+                    plan.status.label(),
+                    plan.revision
+                );
+                println!("goal: {}", plan.goal);
+                println!("workspace: {}", plan.workspace);
+                println!("session: {}", plan.session_id);
+                for task in &plan.tasks {
+                    println!("\n[{}] {} ({})", task.status.label(), task.title, task.id);
+                    if !task.description.is_empty() {
+                        println!("  {}", task.description);
+                    }
+                    for acceptance in &task.acceptance {
+                        println!("  acceptance: {acceptance}");
+                    }
+                    if !task.files.is_empty() {
+                        println!("  files: {}", task.files.join(", "));
+                    }
+                    if !task.notes.is_empty() {
+                        println!("  notes: {}", task.notes);
+                    }
+                }
+            }
+            Ok(0)
+        }
+        TaskCommand::Checkpoints { session, limit } => {
+            let checkpoints = memory.list_checkpoints(&session, limit)?;
+            if json_output {
+                print_json(&checkpoints)?;
+            } else if checkpoints.is_empty() {
+                println!("no checkpoints for session {session}");
+            } else {
+                for checkpoint in checkpoints {
+                    println!(
+                        "{}  {}  state={}  plan={}  {} msgs",
+                        checkpoint.id,
+                        checkpoint.created_at.to_rfc3339(),
+                        checkpoint.state.label(),
+                        checkpoint.plan_id.as_deref().unwrap_or("-"),
+                        checkpoint.conversation.len()
+                    );
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn undo_command(args: UndoArgs, paths: &Paths, cwd: &Path) -> TvResult<i32> {
+    let memory = MemoryStore::open(&paths.database)?;
+    let workspace = args
+        .workspace
+        .clone()
+        .unwrap_or_else(|| cwd.to_path_buf())
+        .canonicalize()
+        .unwrap_or_else(|_| cwd.to_path_buf());
+    let run_id = match args.run {
+        Some(run) => run,
+        None => memory
+            .latest_undoable_run(Some(&workspace.display().to_string()))?
+            .ok_or_else(|| TvError::NotFound("no undoable file changes".into()))?,
+    };
+    let changes = memory.list_file_changes(&run_id, 10_000)?;
+    if changes.is_empty() {
+        return Err(TvError::NotFound(format!(
+            "no file changes recorded for run `{run_id}`"
+        )));
+    }
+    if args.list || !args.yes {
+        println!("run {run_id}: {} recorded change(s)", changes.len());
+        for change in &changes {
+            println!(
+                "  {:<12} {}  (before: {})",
+                change.kind,
+                change.path,
+                if change.before_exists {
+                    "restore"
+                } else {
+                    "delete"
+                }
+            );
+        }
+        if !args.yes {
+            println!("preview only; run `tv undo --run {run_id} --yes` to apply");
+        }
+        return Ok(0);
+    }
+    let report = tv_runtime::journal::undo_run(&memory, &workspace, &run_id)?;
+    println!(
+        "undo {run_id}: {} restored, {} removed, {} skipped, {} conflict(s)",
+        report.restored.len(),
+        report.removed.len(),
+        report.skipped.len(),
+        report.conflicts.len()
+    );
+    for path in &report.restored {
+        println!("  restored {path}");
+    }
+    for path in &report.removed {
+        println!("  removed {path}");
+    }
+    if !report.conflicts.is_empty() {
+        println!("conflicts (changed after the run; left untouched):");
+        for path in &report.conflicts {
+            println!("  {path}");
+        }
+    }
+    Ok(if report.conflicts.is_empty() { 0 } else { 1 })
+}
+
+async fn diff_command(args: DiffArgs, cwd: &Path) -> TvResult<i32> {
+    let workspace = args.workspace.clone().unwrap_or_else(|| cwd.to_path_buf());
+    let mut command = tokio::process::Command::new("git");
+    command.arg("diff");
+    if let Some(base) = &args.base {
+        if base.starts_with('-') || base.contains(char::is_whitespace) {
+            return Err(TvError::Config(
+                "--base must be a revision, not an option or shell fragment".into(),
+            ));
+        }
+        command.arg(format!("{base}...HEAD"));
+    }
+    if let Some(path) = &args.path {
+        if path.starts_with('-') {
+            return Err(TvError::Config("--path must be a path".into()));
+        }
+        command.arg("--").arg(path);
+    }
+    let output = command
+        .current_dir(&workspace)
+        .output()
+        .await
+        .map_err(|error| TvError::Tool(format!("git unavailable: {error}")))?;
+    if !output.status.success() {
+        return Err(TvError::Tool(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let diff = String::from_utf8_lossy(&output.stdout);
+    if diff.trim().is_empty() {
+        println!("working tree is clean");
+    } else {
+        print!("{diff}");
+    }
+    Ok(0)
+}
+
+async fn review_command(
+    args: ReviewArgs,
+    config_path: &Path,
+    paths: &Paths,
+    cwd: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    let workspace = args.workspace.clone().unwrap_or_else(|| cwd.to_path_buf());
+    let mut command = tokio::process::Command::new("git");
+    command.arg("diff");
+    if let Some(base) = &args.base {
+        if base.starts_with('-') || base.contains(char::is_whitespace) {
+            return Err(TvError::Config(
+                "--base must be a revision, not an option or shell fragment".into(),
+            ));
+        }
+        command.arg(format!("{base}...HEAD"));
+    }
+    let output = command
+        .current_dir(&workspace)
+        .output()
+        .await
+        .map_err(|error| TvError::Tool(format!("git unavailable: {error}")))?;
+    if !output.status.success() {
+        return Err(TvError::Tool(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let mut diff = String::from_utf8_lossy(&output.stdout).to_string();
+    if diff.trim().is_empty() && args.base.is_none() {
+        let staged = tokio::process::Command::new("git")
+            .args(["diff", "--staged"])
+            .current_dir(&workspace)
+            .output()
+            .await
+            .map_err(|error| TvError::Tool(format!("git unavailable: {error}")))?;
+        diff = String::from_utf8_lossy(&staged.stdout).to_string();
+    }
+    if diff.trim().is_empty() {
+        return Err(TvError::Tool(
+            "no diff to review (working tree and index are clean)".into(),
+        ));
+    }
+    let mut config = load_merged(config_path, &workspace)?;
+    config.security.permission = tv_core::models::PermissionLevel::ReadOnly;
+    config.execution.approval = ApprovalMode::Deny;
+    config.execution.verification_commands.clear();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths: paths.clone(),
+        workspace,
+        profile: "reviewer".into(),
+        approver: Arc::new(AutoApprover { allow: false }),
+    })
+    .await?;
+    let task = format!(
+        "Review this diff for correctness, regressions, security and missing tests. Report concrete findings with severity, confidence, file/line evidence and remediation. Do not modify files.\n\n```diff\n{}\n```",
+        tv_core::util::truncate_chars(&diff, 180_000)
+    );
+    let mut options = RunOptions::new(task);
+    options.mode = Some(AgentMode::Review);
+    options.model = args.model;
+    options.max_iterations = args.max_steps;
+    let report = runtime.run(options).await?;
+    render_report(&report, json_output, false)?;
+    Ok(if report.status == "completed" { 0 } else { 1 })
+}
+
+async fn resume_command(
+    args: ResumeArgs,
+    config_path: &Path,
+    paths: &Paths,
+    cwd: &Path,
+    json_output: bool,
+) -> TvResult<i32> {
+    run_command(
+        RunArgs {
+            task: Vec::new(),
+            profile: None,
+            model: args.model,
+            mode: None,
+            workspace: None,
+            yes: args.yes,
+            verify: Vec::new(),
+            max_steps: args.max_steps,
+            resume: Some(args.session),
+            session: None,
+            stream: false,
+            plan_id: None,
+            no_plan: false,
+        },
+        None,
+        config_path,
+        paths,
+        cwd,
+        json_output,
+    )
+    .await
+}
+
+fn export_command(
+    session: Option<&str>,
+    output: Option<&Path>,
+    paths: &Paths,
+    json_output: bool,
+) -> TvResult<i32> {
+    let memory = MemoryStore::open(&paths.database)?;
+    let payload = match session {
+        Some(id) => serde_json::to_value(
+            memory
+                .get_session(id)?
+                .ok_or_else(|| TvError::NotFound(format!("session `{id}`")))?,
+        )?,
+        None => serde_json::to_value(memory.list_sessions(50)?)?,
+    };
+    let text = serde_json::to_string_pretty(&payload)?;
+    match output {
+        Some(path) => {
+            std::fs::write(path, text)?;
+            if !json_output {
+                println!("exported to {}", path.display());
+            } else {
+                println!("{}", serde_json::json!({"exported": path}));
+            }
+        }
+        None => println!("{text}"),
+    }
+    Ok(0)
+}
+
+fn restore_command(
+    session: &str,
+    checkpoint_id: Option<&str>,
+    paths: &Paths,
+    json_output: bool,
+) -> TvResult<i32> {
+    let memory = MemoryStore::open(&paths.database)?;
+    let checkpoints = memory.list_checkpoints(session, 100)?;
+    let checkpoint = match checkpoint_id {
+        Some(id) => checkpoints
+            .into_iter()
+            .find(|checkpoint| checkpoint.id == id)
+            .ok_or_else(|| TvError::NotFound(format!("checkpoint `{id}`")))?,
+        None => checkpoints
+            .into_iter()
+            .next()
+            .ok_or_else(|| TvError::NotFound(format!("checkpoint for session `{session}`")))?,
+    };
+    let existing = memory.get_session(session)?;
+    let restored = SessionState {
+        id: session.to_string(),
+        workspace: checkpoint.workspace.clone(),
+        profile: existing
+            .as_ref()
+            .map(|session| session.profile.clone())
+            .unwrap_or_else(|| "engineer".into()),
+        status: "interrupted".into(),
+        created_at: existing
+            .as_ref()
+            .map(|session| session.created_at)
+            .unwrap_or(checkpoint.created_at),
+        updated_at: chrono::Utc::now(),
+        messages: checkpoint.conversation.clone(),
+    };
+    memory.save_session(&restored)?;
+    if json_output {
+        print_json(&serde_json::json!({
+            "session": session,
+            "checkpoint": checkpoint.id,
+            "messages": restored.messages.len(),
+            "state": checkpoint.state.label(),
+        }))?;
+    } else {
+        println!(
+            "restored session {session} from checkpoint {} ({} messages); continue with `tv resume {session}`",
+            checkpoint.id,
+            restored.messages.len()
+        );
+    }
+    Ok(0)
 }
 
 async fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) -> TvResult<i32> {

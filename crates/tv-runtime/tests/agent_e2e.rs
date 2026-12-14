@@ -489,3 +489,244 @@ async fn duplicate_tool_calls_are_blocked_and_finalized() {
     assert_eq!(report.answer, "final answer");
     assert_eq!(report.tool_calls, 2, "third duplicate must be blocked");
 }
+
+async fn mock_plan_provider(counter: Arc<AtomicUsize>) -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let counter = counter.clone();
+            async move {
+                let turn = counter.fetch_add(1, Ordering::SeqCst);
+                let response = match turn {
+                    0 => json!({
+                        "model": "mock-model",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_plan",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "update_plan",
+                                        "arguments": "{\"goal\":\"upgrade the agent\",\"tasks\":[{\"title\":\"inspect the runtime\",\"acceptance\":[\"files read\"]},{\"title\":\"wire durable state\",\"acceptance\":[\"tests pass\"]}]}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }),
+                    1 => json!({
+                        "model": "mock-model",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id":"call_task1","type":"function","function":{"name":"task_update","arguments":"{\"task_id\":\"task-1\",\"status\":\"completed\",\"note\":\"read\"}"}},
+                                    {"id":"call_task2","type":"function","function":{"name":"task_update","arguments":"{\"task_id\":\"task-2\",\"status\":\"completed\"}"}}
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 5}
+                    }),
+                    _ => {
+                        let has_results = body["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|message| message["role"] == "tool")
+                            .count()
+                            >= 3;
+                        assert!(has_results, "final turn must contain tool results: {body}");
+                        json!({
+                            "model": "mock-model",
+                            "choices": [{
+                                "message": {"role": "assistant", "content": "Plan executed and verified."},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 30, "completion_tokens": 4}
+                        })
+                    }
+                };
+                Json(response)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/v1")
+}
+
+#[tokio::test]
+async fn durable_plan_is_executed_and_checkpointed() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = mock_plan_provider(Arc::new(AtomicUsize::new(0))).await;
+    let mut config = Config::default();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url,
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 10,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        tools: true,
+        ..Default::default()
+    });
+    config.profiles.get_mut("engineer").unwrap().tools = vec![
+        "update_plan".into(),
+        "task_update".into(),
+        "task_list".into(),
+    ];
+    config.execution.approval = ApprovalMode::Allow;
+    config.execution.auto_plan = true;
+    config.execution.checkpoint_every = 1;
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths: paths.clone(),
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: true }),
+    })
+    .await
+    .unwrap();
+    let mut options = RunOptions::new("refactor the runtime into durable modules");
+    options.mode = Some(AgentMode::Autonomous);
+    let report = runtime.run(options).await.unwrap();
+    assert_eq!(report.status, "completed", "error: {:?}", report.error);
+    assert!(report.plan_id.is_some());
+    assert_eq!(report.tool_calls, 3);
+    assert_eq!(
+        report.states.last().copied(),
+        Some(tv_core::models::AgentState::Completed)
+    );
+    let memory = tv_memory::MemoryStore::open(&paths.database).unwrap();
+    let plan = memory
+        .get_plan(report.plan_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.status, tv_core::models::PlanStatus::Completed);
+    assert!(memory
+        .latest_checkpoint(&report.session_id)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        memory
+            .get_session(&report.session_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "completed"
+    );
+}
+
+async fn mock_pending_plan_provider(counter: Arc<AtomicUsize>) -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(_body): Json<Value>| {
+            let counter = counter.clone();
+            async move {
+                let turn = counter.fetch_add(1, Ordering::SeqCst);
+                if turn == 0 {
+                    Json(json!({
+                        "model":"mock-model",
+                        "choices":[{
+                            "message":{
+                                "role":"assistant",
+                                "content":"",
+                                "tool_calls":[{
+                                    "id":"call_plan",
+                                    "type":"function",
+                                    "function":{
+                                        "name":"update_plan",
+                                        "arguments":"{\"goal\":\"upgrade\",\"tasks\":[{\"title\":\"inspect\"},{\"title\":\"implement\"}]}"
+                                    }
+                                }]
+                            },
+                            "finish_reason":"tool_calls"
+                        }],
+                        "usage":{"prompt_tokens":10,"completion_tokens":5}
+                    }))
+                } else {
+                    Json(json!({
+                        "model":"mock-model",
+                        "choices":[{
+                            "message":{"role":"assistant","content":"Done."},
+                            "finish_reason":"stop"
+                        }],
+                        "usage":{"prompt_tokens":20,"completion_tokens":2}
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/v1")
+}
+
+#[tokio::test]
+async fn pending_plan_tasks_prevent_a_completed_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = mock_pending_plan_provider(Arc::new(AtomicUsize::new(0))).await;
+    let mut config = Config::default();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url,
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 10,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        tools: true,
+        ..Default::default()
+    });
+    config.profiles.get_mut("engineer").unwrap().tools =
+        vec!["update_plan".into(), "task_update".into()];
+    config.execution.approval = ApprovalMode::Allow;
+    config.execution.auto_plan = true;
+    config.execution.max_iterations = 4;
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths,
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: true }),
+    })
+    .await
+    .unwrap();
+    let mut options = RunOptions::new("refactor the runtime into durable modules");
+    options.mode = Some(AgentMode::Autonomous);
+    let report = runtime.run(options).await.unwrap();
+    assert_ne!(report.status, "completed");
+    assert!(report.error.as_deref().unwrap_or_default().contains("plan"));
+}

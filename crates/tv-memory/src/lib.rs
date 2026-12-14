@@ -688,8 +688,22 @@ impl MemoryStore {
             )
             .optional()
             .map_err(storage)?;
-        text.map(|text| serde_json::from_str(&text).map_err(TvError::from))
-            .transpose()
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        text.map(|text| {
+            let mut session: SessionState = serde_json::from_str(&text)?;
+            if let Some(status) = status {
+                session.status = status;
+            }
+            Ok(session)
+        })
+        .transpose()
     }
 
     pub fn list_sessions(&self, limit: usize) -> TvResult<Vec<SessionState>> {
@@ -710,6 +724,527 @@ impl MemoryStore {
             sessions.push(session);
         }
         Ok(sessions)
+    }
+
+    // ---- Workspace file journal (undo) -------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_file_change(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        path: &str,
+        kind: &str,
+        before_exists: bool,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> TvResult<FileChange> {
+        const MAX_CONTENT: usize = 2 * 1024 * 1024;
+        let record = FileChange {
+            id: Uuid::new_v4().to_string(),
+            run_id: run_id.to_string(),
+            session_id: session_id.to_string(),
+            path: path.to_string(),
+            kind: kind.to_string(),
+            before_exists,
+            before_sha256: before.map(tv_core::util::sha256_hex),
+            after_sha256: after.map(tv_core::util::sha256_hex),
+            before_size: before.map(|bytes| bytes.len() as u64).unwrap_or(0),
+            has_content: before.is_some_and(|bytes| bytes.len() <= MAX_CONTENT),
+            created_at: Utc::now(),
+        };
+        let stored = before.filter(|bytes| bytes.len() <= MAX_CONTENT);
+        let conn = self.conn.lock().map_err(lock_error)?;
+        conn.execute(
+            "INSERT INTO file_changes
+             (id, run_id, session_id, path, kind, before_exists, before_sha256, after_sha256, before_size, before_content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                record.id,
+                record.run_id,
+                record.session_id,
+                record.path,
+                record.kind,
+                record.before_exists as i64,
+                record.before_sha256,
+                record.after_sha256,
+                record.before_size as i64,
+                stored,
+                record.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(storage)?;
+        Ok(record)
+    }
+
+    pub fn list_file_changes(&self, run_id: &str, limit: usize) -> TvResult<Vec<FileChange>> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, run_id, session_id, path, kind, before_exists, before_sha256,
+                        after_sha256, before_size, before_content IS NOT NULL, created_at
+                 FROM file_changes WHERE run_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT ?2",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![run_id, limit.max(1) as i64], |row| {
+                let created_at: String = row.get(10)?;
+                Ok(FileChange {
+                    id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    path: row.get(3)?,
+                    kind: row.get(4)?,
+                    before_exists: row.get::<_, i64>(5)? != 0,
+                    before_sha256: row.get(6)?,
+                    after_sha256: row.get(7)?,
+                    before_size: row.get::<_, i64>(8)? as u64,
+                    has_content: row.get::<_, i64>(9)? != 0,
+                    created_at: DateTime::parse_from_rfc3339(&created_at)
+                        .map(|date| date.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(storage)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+    }
+
+    pub fn file_change_content(&self, id: &str) -> TvResult<Option<Vec<u8>>> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        conn.query_row(
+            "SELECT before_content FROM file_changes WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .map_err(storage)
+        .map(|value| value.flatten())
+    }
+
+    /// Newest run with recorded file changes, optionally scoped to a workspace
+    /// through its session.
+    pub fn latest_undoable_run(&self, workspace: Option<&str>) -> TvResult<Option<String>> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT fc.run_id FROM file_changes fc
+                 LEFT JOIN sessions s ON s.id = fc.session_id
+                 WHERE (?1 IS NULL OR s.workspace = ?1)
+                 GROUP BY fc.run_id ORDER BY MAX(fc.created_at) DESC LIMIT 1",
+                params![workspace],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        Ok(row)
+    }
+
+    pub fn count_file_changes(&self, run_id: &str) -> TvResult<u64> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM file_changes WHERE run_id = ?1",
+            params![run_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count as u64)
+        .map_err(storage)
+    }
+
+    // ---- Durable plans and tasks -------------------------------------------
+
+    pub fn save_plan(&self, plan: &Plan) -> TvResult<()> {
+        let mut conn = self.conn.lock().map_err(lock_error)?;
+        let tx = conn.transaction().map_err(storage)?;
+        tx.execute(
+            "INSERT INTO plans (id, session_id, workspace, goal, status, revision, plan_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status, revision = excluded.revision,
+               plan_json = excluded.plan_json, updated_at = excluded.updated_at",
+            params![
+                plan.id,
+                plan.session_id,
+                plan.workspace,
+                plan.goal,
+                format!("{:?}", plan.status).to_lowercase(),
+                plan.revision as i64,
+                serde_json::to_string(plan)?,
+                plan.created_at.to_rfc3339(),
+                plan.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "DELETE FROM plan_tasks WHERE plan_id = ?1",
+            params![plan.id],
+        )
+        .map_err(storage)?;
+        for (position, task) in plan.tasks.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO plan_tasks (id, plan_id, position, title, status, task_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    task.id,
+                    plan.id,
+                    position as i64,
+                    task.title,
+                    task.status.label(),
+                    serde_json::to_string(task)?,
+                    plan.updated_at.to_rfc3339(),
+                ],
+            )
+            .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn get_plan(&self, id: &str) -> TvResult<Option<Plan>> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT plan_json FROM plans WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        text.map(|text| serde_json::from_str(&text).map_err(TvError::from))
+            .transpose()
+    }
+
+    pub fn latest_plan(&self, workspace: &str) -> TvResult<Option<Plan>> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT plan_json FROM plans WHERE workspace = ?1 ORDER BY updated_at DESC LIMIT 1",
+                params![workspace],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        text.map(|text| serde_json::from_str(&text).map_err(TvError::from))
+            .transpose()
+    }
+
+    pub fn list_plans(&self, workspace: Option<&str>, limit: usize) -> TvResult<Vec<Plan>> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let mut statement = conn
+            .prepare(
+                "SELECT plan_json FROM plans
+                 WHERE (?1 IS NULL OR workspace = ?1)
+                 ORDER BY updated_at DESC LIMIT ?2",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![workspace, limit.max(1) as i64], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(storage)?;
+        let mut plans = Vec::new();
+        for row in rows {
+            plans.push(serde_json::from_str(&row.map_err(storage)?)?);
+        }
+        Ok(plans)
+    }
+
+    pub fn update_task(
+        &self,
+        plan_id: &str,
+        task_id: &str,
+        status: TaskStatus,
+        note: Option<&str>,
+    ) -> TvResult<Plan> {
+        let mut plan = self
+            .get_plan(plan_id)?
+            .ok_or_else(|| TvError::NotFound(format!("plan `{plan_id}`")))?;
+        let task = plan
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| TvError::NotFound(format!("task `{task_id}`")))?;
+        task.status = status;
+        if let Some(note) = note {
+            if !note.trim().is_empty() {
+                task.notes = note.trim().to_string();
+            }
+        }
+        plan.revision += 1;
+        plan.updated_at = Utc::now();
+        let all_done = plan.tasks.iter().all(|task| task.status.is_done());
+        if all_done && plan.status == PlanStatus::Active {
+            plan.status = PlanStatus::Completed;
+        }
+        self.save_plan(&plan)?;
+        Ok(plan)
+    }
+
+    pub fn plan_tasks(&self, plan_id: &str) -> TvResult<Vec<PlanTask>> {
+        Ok(self
+            .get_plan(plan_id)?
+            .map(|plan| plan.tasks)
+            .unwrap_or_default())
+    }
+
+    // ---- Checkpoints and crash recovery ------------------------------------
+
+    pub fn save_checkpoint(&self, checkpoint: &Checkpoint) -> TvResult<()> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        conn.execute(
+            "INSERT INTO checkpoints (id, run_id, session_id, workspace, label, state, plan_id, conversation_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                checkpoint.id,
+                checkpoint.run_id,
+                checkpoint.session_id,
+                checkpoint.workspace,
+                checkpoint.label,
+                checkpoint.state.label(),
+                checkpoint.plan_id,
+                serde_json::to_string(&checkpoint.conversation)?,
+                checkpoint.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(storage)?;
+        // Keep the last 50 checkpoints per session; they are recovery aids,
+        // not an unbounded transcript store.
+        conn.execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1 AND id NOT IN (
+                SELECT id FROM checkpoints WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 50
+             )",
+            params![checkpoint.session_id],
+        )
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn latest_checkpoint(&self, session_id: &str) -> TvResult<Option<Checkpoint>> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+        );
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let row: Option<Row> = conn
+            .query_row(
+                "SELECT id, run_id, session_id, workspace, label, state, plan_id, conversation_json, created_at
+                 FROM checkpoints WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                        row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+        match row {
+            None => Ok(None),
+            Some((
+                id,
+                run_id,
+                session_id,
+                workspace,
+                label,
+                state,
+                plan_id,
+                conversation,
+                created_at,
+            )) => Ok(Some(Checkpoint {
+                id,
+                run_id,
+                session_id,
+                workspace,
+                label,
+                state: parse_state(&state),
+                plan_id,
+                conversation: serde_json::from_str(&conversation)?,
+                created_at: DateTime::parse_from_rfc3339(&created_at)
+                    .map(|date| date.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })),
+        }
+    }
+
+    pub fn list_checkpoints(&self, session_id: &str, limit: usize) -> TvResult<Vec<Checkpoint>> {
+        let mut checkpoints = Vec::new();
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, run_id, session_id, workspace, label, state, plan_id, conversation_json, created_at
+                 FROM checkpoints WHERE session_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map(params![session_id, limit.max(1) as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })
+            .map_err(storage)?;
+        for row in rows {
+            let (
+                id,
+                run_id,
+                session_id,
+                workspace,
+                label,
+                state,
+                plan_id,
+                conversation,
+                created_at,
+            ) = row.map_err(storage)?;
+            checkpoints.push(Checkpoint {
+                id,
+                run_id,
+                session_id,
+                workspace,
+                label,
+                state: parse_state(&state),
+                plan_id,
+                conversation: serde_json::from_str(&conversation)?,
+                created_at: DateTime::parse_from_rfc3339(&created_at)
+                    .map(|date| date.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            });
+        }
+        Ok(checkpoints)
+    }
+
+    /// Mark sessions left in a non-terminal state by a previous process as
+    /// interrupted. `stale_after_seconds` protects a concurrently running
+    /// agent; CLI startup uses 0 because no run exists yet in that process.
+    pub fn recover_interrupted_sessions(&self, stale_after_seconds: i64) -> TvResult<u64> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let cutoff =
+            (Utc::now() - chrono::Duration::seconds(stale_after_seconds.max(0))).to_rfc3339();
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET status = 'interrupted'
+                 WHERE status IN ('running', 'executing', 'planning', 'awaiting-approval', 'waiting-for-tools', 'delegating', 'verifying', 'recovering')
+                   AND updated_at <= ?1",
+                params![cutoff],
+            )
+            .map_err(storage)?;
+        Ok(changed as u64)
+    }
+
+    // ---- Session search ----------------------------------------------------
+
+    pub fn search_sessions(&self, query: &str, limit: usize) -> TvResult<Vec<SessionState>> {
+        let limit = limit.max(1) as i64;
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let mut sessions = Vec::new();
+        if !query.trim().is_empty() {
+            let fts = fts_query(query);
+            let mut statement = conn
+                .prepare(
+                    "SELECT s.state_json FROM session_fts f JOIN sessions s ON s.id = f.id
+                     WHERE session_fts MATCH ?1 ORDER BY rank LIMIT ?2",
+                )
+                .map_err(storage)?;
+            if let Ok(rows) =
+                statement.query_map(params![fts, limit], |row| row.get::<_, String>(0))
+            {
+                for text in rows.flatten() {
+                    if let Ok(mut session) = serde_json::from_str::<SessionState>(&text) {
+                        session.status =
+                            session_status(&conn, &session.id).unwrap_or(session.status);
+                        sessions.push(session);
+                    }
+                }
+            }
+            if sessions.is_empty() {
+                let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+                let mut statement = conn
+                    .prepare(
+                        "SELECT state_json FROM sessions WHERE state_json LIKE ?1 ESCAPE '\\'
+                         ORDER BY updated_at DESC LIMIT ?2",
+                    )
+                    .map_err(storage)?;
+                let rows = statement
+                    .query_map(params![pattern, limit], |row| row.get::<_, String>(0))
+                    .map_err(storage)?;
+                for row in rows {
+                    let text = row.map_err(storage)?;
+                    sessions.push(serde_json::from_str(&text)?);
+                }
+            }
+        }
+        Ok(sessions)
+    }
+
+    pub fn session_checkpoints(&self, session_id: &str, limit: usize) -> TvResult<Vec<Checkpoint>> {
+        self.list_checkpoints(session_id, limit)
+    }
+
+    // ---- Observability -----------------------------------------------------
+
+    pub fn usage_summary(&self) -> TvResult<UsageSummary> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let row = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(iterations),0), COALESCE(SUM(tool_calls),0)
+                 FROM run_metrics",
+                [],
+                |row| {
+                    Ok(UsageSummary {
+                        runs: row.get::<_, i64>(0)? as u64,
+                        input_tokens: row.get::<_, i64>(1)? as u64,
+                        output_tokens: row.get::<_, i64>(2)? as u64,
+                        cost_usd: row.get::<_, f64>(3)?,
+                        iterations: row.get::<_, i64>(4)? as u64,
+                        tool_calls: row.get::<_, i64>(5)? as u64,
+                    })
+                },
+            )
+            .map_err(storage)?;
+        Ok(row)
+    }
+
+    pub fn usage_by_model(&self) -> TvResult<Vec<ModelUsage>> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        let mut statement = conn
+            .prepare(
+                "SELECT model, provider, COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cost_usd)
+                 FROM run_metrics GROUP BY model, provider ORDER BY SUM(input_tokens) DESC",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(ModelUsage {
+                    model: row.get(0)?,
+                    provider: row.get(1)?,
+                    runs: row.get::<_, i64>(2)? as u64,
+                    input_tokens: row.get::<_, i64>(3)? as u64,
+                    output_tokens: row.get::<_, i64>(4)? as u64,
+                    cost_usd: row.get::<_, f64>(5)?,
+                })
+            })
+            .map_err(storage)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+    }
+
+    pub fn schema_version(&self) -> TvResult<i64> {
+        let conn = self.conn.lock().map_err(lock_error)?;
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(storage)
     }
 }
 
@@ -1004,5 +1539,158 @@ mod tests {
         store.save_run(&report).unwrap();
         assert_eq!(store.get_run("run-1").unwrap().unwrap().answer, "done");
         assert_eq!(store.list_runs(5).unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod durable_state_tests {
+    use super::*;
+    use tv_core::models::{AgentState, Message, Plan, PlanTask, SessionState, TaskStatus};
+
+    fn plan(store: &MemoryStore) -> Plan {
+        let mut plan = Plan::new("session-1", "/repo", "make it durable");
+        plan.tasks = vec![
+            PlanTask {
+                id: "task-1".into(),
+                title: "inspect".into(),
+                description: String::new(),
+                acceptance: vec!["files read".into()],
+                dependencies: vec![],
+                agent: None,
+                files: vec![],
+                status: TaskStatus::Pending,
+                notes: String::new(),
+            },
+            PlanTask {
+                id: "task-2".into(),
+                title: "patch".into(),
+                description: String::new(),
+                acceptance: vec!["tests pass".into()],
+                dependencies: vec!["task-1".into()],
+                agent: Some("coder".into()),
+                files: vec![],
+                status: TaskStatus::Pending,
+                notes: String::new(),
+            },
+        ];
+        store.save_plan(&plan).unwrap();
+        plan
+    }
+
+    #[test]
+    fn plans_tasks_and_completion_round_trip() {
+        let store = MemoryStore::in_memory().unwrap();
+        let plan = plan(&store);
+        let loaded = store.get_plan(&plan.id).unwrap().unwrap();
+        assert_eq!(loaded.tasks.len(), 2);
+        assert_eq!(store.list_plans(Some("/repo"), 5).unwrap().len(), 1);
+        assert_eq!(store.latest_plan("/repo").unwrap().unwrap().id, plan.id);
+        store
+            .update_task(&plan.id, "task-1", TaskStatus::Completed, Some("read"))
+            .unwrap();
+        let updated = store
+            .update_task(&plan.id, "task-2", TaskStatus::Completed, None)
+            .unwrap();
+        assert_eq!(updated.status, PlanStatus::Completed);
+        assert_eq!(updated.revision, plan.revision + 2);
+        assert_eq!(
+            store.get_plan(&plan.id).unwrap().unwrap().tasks[0].notes,
+            "read"
+        );
+    }
+
+    #[test]
+    fn checkpoints_persist_and_recovery_marks_running_sessions() {
+        let store = MemoryStore::in_memory().unwrap();
+        let session = SessionState {
+            id: "session-1".into(),
+            workspace: "/repo".into(),
+            profile: "engineer".into(),
+            status: "running".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            messages: vec![Message::user("do the thing")],
+        };
+        store.save_session(&session).unwrap();
+        store
+            .save_checkpoint(&Checkpoint {
+                id: "cp-1".into(),
+                run_id: "run-1".into(),
+                session_id: "session-1".into(),
+                workspace: "/repo".into(),
+                label: "iteration 1".into(),
+                state: AgentState::Executing,
+                plan_id: None,
+                conversation: session.messages.clone(),
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        let checkpoint = store.latest_checkpoint("session-1").unwrap().unwrap();
+        assert_eq!(checkpoint.state, AgentState::Executing);
+        assert_eq!(checkpoint.conversation.len(), 1);
+        assert_eq!(store.recover_interrupted_sessions(0).unwrap(), 1);
+        assert_eq!(
+            store.get_session("session-1").unwrap().unwrap().status,
+            "interrupted"
+        );
+    }
+
+    #[test]
+    fn session_search_matches_message_content() {
+        let store = MemoryStore::in_memory().unwrap();
+        let session = SessionState {
+            id: "session-search".into(),
+            workspace: "/repo".into(),
+            profile: "engineer".into(),
+            status: "completed".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            messages: vec![
+                Message::user("why does the auth middleware panic"),
+                Message::assistant("the token clock skew check overflows"),
+            ],
+        };
+        store.save_session(&session).unwrap();
+        let hits = store.search_sessions("middleware", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "session-search");
+    }
+
+    #[test]
+    fn metrics_are_aggregated_per_model() {
+        let store = MemoryStore::in_memory().unwrap();
+        let report = RunReport {
+            run_id: "run-m".into(),
+            session_id: "s".into(),
+            status: "completed".into(),
+            mode: tv_core::models::AgentMode::Autonomous,
+            task: "t".into(),
+            answer: "a".into(),
+            model: "m1".into(),
+            provider: "p".into(),
+            usage: tv_core::models::Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: Some(0.01),
+            },
+            iterations: 1,
+            tool_calls: 2,
+            tool_names: vec![],
+            states: vec![],
+            plan_id: None,
+            warnings: vec![],
+            verification: vec![],
+            context: Default::default(),
+            started_at: Utc::now(),
+            finished_at: Utc::now(),
+            error: None,
+        };
+        store.save_run(&report).unwrap();
+        let summary = store.usage_summary().unwrap();
+        assert_eq!(summary.runs, 1);
+        assert_eq!(summary.input_tokens, 10);
+        assert!((summary.cost_usd - 0.01).abs() < f64::EPSILON);
+        assert_eq!(store.usage_by_model().unwrap()[0].model, "m1");
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     }
 }

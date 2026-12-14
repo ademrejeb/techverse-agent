@@ -64,6 +64,17 @@ pub async fn run(
     policy: &SandboxPolicy,
 ) -> TvResult<SandboxOutput> {
     let backend = choose_backend(&policy.mode)?;
+    if policy.require_network_isolation
+        && !policy.allow_network
+        && !matches!(
+            backend,
+            Backend::Bwrap | Backend::Docker | Backend::AppContainer
+        )
+    {
+        return Err(TvError::Policy(format!(
+            "network isolation is required but backend `{backend:?}` cannot enforce it; install bubblewrap (Linux) or use sandbox = \"docker\" with an image"
+        )));
+    }
     match backend {
         Backend::Off => run_command(program, args, cwd, timeout_seconds, None, false).await,
         Backend::Bwrap => run_bwrap(program, args, cwd, timeout_seconds, policy).await,
@@ -282,6 +293,114 @@ async fn run_command(
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         backend: backend.into(),
     })
+}
+
+#[cfg(windows)]
+static APPCONTAINER_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::BTreeMap<String, std::sync::Arc<sandboxrs_windows::Sandbox>>,
+    >,
+> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+async fn run_appcontainer(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_seconds: u64,
+    policy: &SandboxPolicy,
+) -> TvResult<SandboxOutput> {
+    use sandboxrs_windows::{Sandbox, Stdio};
+    let workspace = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let mut builder = Sandbox::builder(&workspace)
+        .timeout(Duration::from_secs(timeout_seconds.max(1)))
+        .max_memory(policy.memory_mb.saturating_mul(1024 * 1024))
+        .max_processes(policy.max_processes)
+        .identity("techverse-agent");
+    for root in &policy.appcontainer_read_roots {
+        if root.is_dir() {
+            builder = builder.read_only(root);
+        }
+    }
+    let key = format!(
+        "{}|{:?}|{}|{}|{}",
+        workspace.display(),
+        policy.appcontainer_read_roots,
+        policy.memory_mb,
+        policy.max_processes,
+        timeout_seconds
+    );
+    let cache = APPCONTAINER_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let existing = {
+        let guard = cache.lock();
+        guard.ok().and_then(|cache| cache.get(&key).cloned())
+    };
+    let sandbox = match existing {
+        Some(existing) => existing,
+        None => {
+            let built = builder.build().map_err(|error| {
+                TvError::Policy(format!("AppContainer sandbox unavailable: {error}"))
+            })?;
+            let built = std::sync::Arc::new(built);
+            if let Ok(mut cache) = cache.lock() {
+                cache.insert(key, built.clone());
+            }
+            built
+        }
+    };
+    let program = program.to_string();
+    let args = args.to_vec();
+    let cwd = cwd.to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = sandbox.command(&program);
+        command
+            .args(&args)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "PATHEXT",
+            "SHELL",
+            "LANG",
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                command.env(name, value);
+            }
+        }
+        command.output()
+    })
+    .await
+    .map_err(|error| TvError::Tool(format!("AppContainer task failed: {error}")))?
+    .map_err(|error| TvError::Tool(format!("AppContainer command failed: {error}")))?;
+    Ok(SandboxOutput {
+        success: output.status.success(),
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        backend: format!("appcontainer:{}", output.backend.as_str()),
+    })
+}
+
+#[cfg(not(windows))]
+async fn run_appcontainer(
+    _program: &str,
+    _args: &[String],
+    _cwd: &Path,
+    _timeout_seconds: u64,
+    _policy: &SandboxPolicy,
+) -> TvResult<SandboxOutput> {
+    Err(TvError::Policy(
+        "the AppContainer sandbox backend is Windows-only".into(),
+    ))
 }
 
 async fn run_docker(

@@ -206,6 +206,38 @@ impl ChatApp {
         self.refresh_workspace_state();
     }
 
+    fn refresh_workspace_state(&mut self) {
+        if let Ok(memory) = MemoryStore::open(&self.paths.database) {
+            self.sessions = memory
+                .list_sessions(8)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|session| {
+                    let task = session
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == Role::User)
+                        .map(|message| tv_core::util::truncate_chars(message.content.trim(), 42))
+                        .unwrap_or_else(|| "(no task)".into());
+                    (session.id, session.status, task)
+                })
+                .collect();
+            self.plan = memory
+                .latest_plan(&self.workspace.display().to_string())
+                .ok()
+                .flatten();
+        }
+        self.git_branch = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&self.workspace)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+    }
+
     fn push(&mut self, role: ChatRole, text: impl Into<String>, ok: Option<bool>) {
         self.messages.push(ChatMessage {
             role,
@@ -328,6 +360,151 @@ impl ChatApp {
                     }
                 }
             }
+            "/plan" => {
+                self.mode = Some(AgentMode::Plan);
+                self.system("Next task runs read-only in plan mode. /build switches back.");
+            }
+            "/build" => {
+                self.mode = Some(AgentMode::Autonomous);
+                self.system("Next task runs in build mode.");
+            }
+            "/tasks" => match MemoryStore::open(&self.paths.database).and_then(|memory| {
+                memory.list_plans(Some(&self.workspace.display().to_string()), 10)
+            }) {
+                Ok(plans) if plans.is_empty() => {
+                    self.system("No durable plans for this workspace.")
+                }
+                Ok(plans) => {
+                    let mut lines =
+                        vec!["Plans (see the inspector for the active plan)".to_string()];
+                    for plan in plans {
+                        lines.push(format!(
+                            "  {} [{}] {} — {}",
+                            &plan.id[..plan.id.len().min(8)],
+                            plan.status.label(),
+                            plan.completion_report(),
+                            plan.goal
+                        ));
+                    }
+                    self.system(lines.join("\n"));
+                }
+                Err(error) => self.system(format!("Could not read plans: {error}")),
+            },
+            "/context" => {
+                let sections = self
+                    .last_context
+                    .sections
+                    .iter()
+                    .map(|(name, tokens)| format!("{name}={tokens}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.system(format!(
+                    "context {}/{} tokens · {} dropped · {}",
+                    self.last_context.used_tokens,
+                    self.last_context.budget_tokens,
+                    self.last_context.dropped_messages,
+                    sections
+                ));
+            }
+            "/compact" => match &self.session {
+                Some(id) => match runtime.compact_session(id).await {
+                    Ok((before, after)) => {
+                        self.system(format!("Compacted session: {before} messages -> {after}"))
+                    }
+                    Err(error) => self.system(format!("Compaction failed: {error}")),
+                },
+                None => self.system("No persisted session to compact yet."),
+            },
+            "/diff" => {
+                let output = std::process::Command::new("git")
+                    .args(["diff", "--stat"])
+                    .current_dir(&self.workspace)
+                    .output();
+                match output {
+                    Ok(output) if output.status.success() => {
+                        let text = String::from_utf8_lossy(&output.stdout);
+                        self.system(if text.trim().is_empty() {
+                            "Working tree is clean.".into()
+                        } else {
+                            text.trim().to_string()
+                        });
+                    }
+                    Ok(output) => self.system(format!(
+                        "git diff failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )),
+                    Err(error) => self.system(format!("git unavailable: {error}")),
+                }
+            }
+            "/undo" => match MemoryStore::open(&self.paths.database) {
+                Ok(memory) => {
+                    let workspace = self
+                        .workspace
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.workspace.clone());
+                    let run =
+                        match memory.latest_undoable_run(Some(&workspace.display().to_string())) {
+                            Ok(Some(run)) => run,
+                            _ => {
+                                self.system("No undoable file changes for this workspace.");
+                                return;
+                            }
+                        };
+                    if arg.eq_ignore_ascii_case("confirm") {
+                        match tv_runtime::journal::undo_run(&memory, &workspace, &run) {
+                            Ok(report) => self.system(format!(
+                                "Undo {run}: {} restored, {} removed, {} skipped, {} conflict(s)",
+                                report.restored.len(),
+                                report.removed.len(),
+                                report.skipped.len(),
+                                report.conflicts.len()
+                            )),
+                            Err(error) => self.system(format!("Undo failed: {error}")),
+                        }
+                    } else {
+                        match memory.list_file_changes(&run, 100) {
+                            Ok(changes) => {
+                                let mut lines = vec![format!(
+                                    "Run {run}: {} recorded change(s). Use /undo confirm to apply.",
+                                    changes.len()
+                                )];
+                                for change in changes {
+                                    lines.push(format!("  {:<12} {}", change.kind, change.path));
+                                }
+                                self.system(lines.join("\n"));
+                            }
+                            Err(error) => self.system(format!("Could not read changes: {error}")),
+                        }
+                    }
+                }
+                Err(error) => self.system(format!("Could not open local state: {error}")),
+            },
+            "/checkpoints" => match &self.session {
+                Some(id) => match MemoryStore::open(&self.paths.database)
+                    .and_then(|memory| memory.list_checkpoints(id, 10))
+                {
+                    Ok(checkpoints) if checkpoints.is_empty() => {
+                        self.system("No checkpoints for this session yet.")
+                    }
+                    Ok(checkpoints) => {
+                        let mut lines = vec![
+                            "Checkpoints (restore with tv restore <session> --checkpoint <id>)"
+                                .to_string(),
+                        ];
+                        for checkpoint in checkpoints {
+                            lines.push(format!(
+                                "  {}  {}  {}",
+                                checkpoint.id,
+                                checkpoint.state.label(),
+                                checkpoint.created_at.to_rfc3339()
+                            ));
+                        }
+                        self.system(lines.join("\n"));
+                    }
+                    Err(error) => self.system(format!("Could not read checkpoints: {error}")),
+                },
+                None => self.system("No session selected."),
+            },
             "/tools" => {
                 if self.tools.is_empty() {
                     self.system("No tools are enabled for this profile.");
@@ -1030,6 +1207,231 @@ fn draw(frame: &mut Frame<'_>, app: &mut ChatApp) {
     }
 }
 
+fn panel_block(title: impl Into<String>) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(
+            title.into(),
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ))
+}
+
+fn draw_sidebar(frame: &mut Frame<'_>, area: Rect, app: &ChatApp) {
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "SESSIONS",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if app.sessions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  no persisted sessions",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (id, status, task) in &app.sessions {
+        let current = app.session.as_deref() == Some(id.as_str());
+        lines.push(Line::from(vec![
+            Span::styled(
+                if current { "› " } else { "  " },
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                format!("{:<8} ", &id[..id.len().min(8)]),
+                Style::default().fg(if status == "interrupted" {
+                    Color::Yellow
+                } else {
+                    Color::Gray
+                }),
+            ),
+            Span::raw(tv_core::util::truncate_chars(task, 14)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "PLAN",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    match &app.plan {
+        None => lines.push(Line::from(Span::styled(
+            "  no active plan",
+            Style::default().fg(Color::DarkGray),
+        ))),
+        Some(plan) => {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  [{}] {}/{} done",
+                    plan.status.label(),
+                    plan.tasks
+                        .iter()
+                        .filter(|task| task.status == tv_core::models::TaskStatus::Completed)
+                        .count(),
+                    plan.tasks.len()
+                ),
+                Style::default().fg(Color::Gray),
+            )));
+            for task in &plan.tasks {
+                let marker = match task.status {
+                    tv_core::models::TaskStatus::Completed => "✓",
+                    tv_core::models::TaskStatus::InProgress => "→",
+                    tv_core::models::TaskStatus::Blocked => "!",
+                    tv_core::models::TaskStatus::Abandoned => "−",
+                    tv_core::models::TaskStatus::Pending => "·",
+                };
+                let color = match task.status {
+                    tv_core::models::TaskStatus::Completed => Color::Green,
+                    tv_core::models::TaskStatus::Blocked => Color::Red,
+                    tv_core::models::TaskStatus::InProgress => Color::Yellow,
+                    _ => Color::Gray,
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {marker} "), Style::default().fg(color)),
+                    Span::raw(tv_core::util::truncate_chars(&task.title, 18)),
+                ]));
+            }
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "AGENT",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!("  profile {}", app.profile)));
+    lines.push(Line::from(format!(
+        "  mode    {}",
+        app.mode.map(AgentMode::label).unwrap_or("default")
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).block(panel_block(" Workspace ")),
+        area,
+    );
+}
+
+fn draw_inspector(frame: &mut Frame<'_>, area: Rect, app: &ChatApp) {
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "RUNTIME",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!("  state   {}", app.agent_state)));
+    lines.push(Line::from(format!("  model   {}", app.model)));
+    lines.push(Line::from(format!("  provider {}", app.provider)));
+    if !app.git_branch.is_empty() {
+        lines.push(Line::from(format!(
+            "  branch  {}",
+            tv_core::util::truncate_chars(&app.git_branch, 15)
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "CONTEXT",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let ratio = if app.last_context.budget_tokens == 0 {
+        0.0
+    } else {
+        app.last_context.used_tokens as f32 / app.last_context.budget_tokens as f32
+    };
+    let filled = (ratio.clamp(0.0, 1.0) * 8.0).round() as usize;
+    lines.push(Line::from(vec![
+        Span::styled("[", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "#".repeat(filled),
+            Style::default().fg(if ratio > 0.85 {
+                Color::Red
+            } else {
+                Color::Green
+            }),
+        ),
+        Span::styled("-".repeat(8 - filled), Style::default().fg(Color::DarkGray)),
+        Span::raw(format!(
+            "] {:.0}% {:.1}/{:.0}k",
+            ratio * 100.0,
+            app.last_context.used_tokens as f32 / 1000.0,
+            app.last_context.budget_tokens as f32 / 1000.0
+        )),
+    ]));
+    for (name, tokens) in &app.last_context.sections {
+        lines.push(Line::from(Span::styled(
+            format!("  {name:<9} {tokens}"),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "TOOLS",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!(
+        "  enabled {} · used today {}",
+        app.tools.len(),
+        app.last_tools.len()
+    )));
+    if !app.last_tools.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                tv_core::util::truncate_chars(&app.last_tools.join(", "), 64)
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    if !app.warnings.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "WARNINGS",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for warning in app.warnings.iter().take(4) {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", tv_core::util::truncate_chars(warning, 44)),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "KEYS",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    for hint in [
+        "Ctrl+K palette",
+        "Ctrl+P sessions",
+        "Ctrl+T tasks",
+        "Ctrl+R history",
+        "?      help",
+        "Esc    cancel",
+    ] {
+        lines.push(Line::from(Span::styled(
+            format!("  {hint}"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(panel_block(" Inspector ")),
+        area,
+    );
+}
+
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &ChatApp) {
     let elapsed = app
         .started_at
@@ -1607,6 +2009,30 @@ mod tests {
             let backend = TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let rendered = buffer
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                rendered.contains("TechVerse"),
+                "header missing at {width}x{height}"
+            );
+            assert!(
+                rendered.contains("Enter"),
+                "footer missing at {width}x{height}"
+            );
+            if width >= 100 {
+                assert!(
+                    rendered.contains("SESSIONS"),
+                    "sidebar missing at {width}x{height}"
+                );
+                assert!(
+                    rendered.contains("Inspector"),
+                    "inspector missing at {width}x{height}"
+                );
+            }
         }
     }
 
@@ -1624,6 +2050,110 @@ mod tests {
             _ => fallback,
         }
         .to_string()
+    }
+
+    #[test]
+    fn writes_tui_snapshot_when_requested() {
+        let Ok(path) = std::env::var("TV_TUI_SNAPSHOT") else {
+            return;
+        };
+        let mut app = app();
+        app.session = Some("6f1d2c3a-0000-4000-8000-000000000000".into());
+        app.model = "qwen2.5-coder:7b".into();
+        app.provider = "ollama".into();
+        app.selected_model = Some("ollama/qwen2.5-coder:7b".into());
+        app.tools = vec![
+            "read_file".into(),
+            "edit_file".into(),
+            "apply_patch".into(),
+            "run_command".into(),
+            "lsp_diagnostics".into(),
+            "update_plan".into(),
+        ];
+        app.agent_state = "executing".into();
+        app.git_branch = "feature/durable-plans".into();
+        app.mode = Some(AgentMode::Autonomous);
+        app.last_context = ContextReport {
+            used_tokens: 8_420,
+            budget_tokens: 21_376,
+            dropped_messages: 2,
+            sections: [
+                ("system".to_string(), 1_900u32),
+                ("tools".to_string(), 2_100),
+                ("history".to_string(), 4_420),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        app.last_tools = vec![
+            "read_file".into(),
+            "edit_file".into(),
+            "lsp_diagnostics".into(),
+        ];
+        app.sessions = vec![
+            (
+                "6f1d2c3a".into(),
+                "running".into(),
+                "refactor the storage layer".into(),
+            ),
+            (
+                "1a2b3c4d".into(),
+                "completed".into(),
+                "add durable checkpoints".into(),
+            ),
+        ];
+        let mut plan = tv_core::models::Plan::new(
+            "6f1d2c3a",
+            "/repo/techverse-agent",
+            "Make the harness resumable",
+        );
+        plan.tasks = vec![
+            tv_core::models::PlanTask {
+                id: "task-1".into(),
+                title: "inspect runtime state".into(),
+                description: String::new(),
+                acceptance: vec![],
+                dependencies: vec![],
+                agent: None,
+                files: vec![],
+                status: tv_core::models::TaskStatus::Completed,
+                notes: String::new(),
+            },
+            tv_core::models::PlanTask {
+                id: "task-2".into(),
+                title: "persist checkpoints".into(),
+                description: String::new(),
+                acceptance: vec![],
+                dependencies: vec![],
+                agent: None,
+                files: vec![],
+                status: tv_core::models::TaskStatus::InProgress,
+                notes: String::new(),
+            },
+        ];
+        app.plan = Some(plan);
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut html = String::from(
+            "<html><body style=\"margin:0;background:#0b0d10\"><pre style=\"margin:0;padding:12px;background:#0b0d10;color:#d8e0ea;font-family:'Cascadia Code','JetBrains Mono',monospace;font-size:13px;line-height:1.25;width:120ch\">",
+        );
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                let style = cell.style();
+                let fg = color_hex(style.fg.unwrap_or(Color::Reset), "#d8e0ea");
+                let bg = color_hex(style.bg.unwrap_or(Color::Reset), "#0b0d10");
+                let text = cell.symbol().replace('&', "&amp;").replace('<', "&lt;");
+                html.push_str(&format!(
+                    "<span style=\"color:{fg};background:{bg}\">{text}</span>"
+                ));
+            }
+            html.push('\n');
+        }
+        html.push_str("</pre></body></html>");
+        std::fs::write(path, html).unwrap();
     }
 
     #[test]

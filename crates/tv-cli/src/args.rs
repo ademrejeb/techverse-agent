@@ -212,6 +212,69 @@ pub struct RunArgs {
     pub no_plan: bool,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum PluginCommand {
+    /// List installed plugin manifests.
+    List,
+    /// Install a local directory or Git repository.
+    Install {
+        /// Local plugin directory (or plugin.toml path).
+        source: Option<PathBuf>,
+        /// Clone a Git repository instead.
+        #[arg(long)]
+        git: Option<String>,
+        #[arg(long, default_value = "main")]
+        reference: String,
+        /// Expected SHA-256 of plugin.toml.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Pinned base64 Ed25519 public key; requires plugin.toml.sig.
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Replace an existing plugin with the same name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Reinstall a plugin from its recorded local/Git source.
+    Update { name: String },
+    /// Remove an installed plugin.
+    Remove {
+        name: String,
+        /// Required to delete the plugin directory.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Validate a local manifest and optional signature without installing.
+    Validate {
+        path: PathBuf,
+        #[arg(long)]
+        public_key: Option<String>,
+        /// Signature file; defaults to plugin.toml.sig next to the manifest.
+        #[arg(long)]
+        signature: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// List durable plans.
+    List {
+        /// Include plans for every workspace.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Show one plan with tasks and acceptance criteria.
+    Show { id: String },
+    /// List recovery checkpoints for a session.
+    Checkpoints {
+        session: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
 #[derive(Debug, Args, Clone)]
 pub struct ReviewArgs {
     /// Diff against this revision (for example `main`). Omit to review the working tree.

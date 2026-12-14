@@ -375,6 +375,393 @@ async fn runs(State(state): State<ServerState>) -> Json<serde_json::Value> {
     }
 }
 
+async fn session(State(state): State<ServerState>, AxumPath(id): AxumPath<String>) -> Response {
+    match MemoryStore::open(&state.paths.database).and_then(|store| store.get_session(&id)) {
+        Ok(Some(session)) => Json(session).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"session not found"})),
+        )
+            .into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+async fn diff(Query(query): Query<ListQuery>) -> Response {
+    let workspace = query
+        .workspace
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut command = tokio::process::Command::new("git");
+    command.arg("diff");
+    if let Some(base) = query
+        .query
+        .as_deref()
+        .filter(|base| !base.trim().is_empty())
+    {
+        if base.starts_with('-') || base.contains(char::is_whitespace) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"base must be a revision"})),
+            )
+                .into_response();
+        }
+        command.arg(format!("{base}...HEAD"));
+    }
+    match command.current_dir(&workspace).output().await {
+        Ok(output) if output.status.success() => Json(json!({
+            "workspace": workspace,
+            "diff": String::from_utf8_lossy(&output.stdout),
+        }))
+        .into_response(),
+        Ok(output) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": String::from_utf8_lossy(&output.stderr)})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("git unavailable: {error}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+async fn metrics(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    match MemoryStore::open(&state.paths.database) {
+        Ok(store) => Json(json!({
+            "summary": store.usage_summary().ok(),
+            "models": store.usage_by_model().ok(),
+            "schema_version": store.schema_version().ok(),
+        })),
+        Err(error) => Json(json!({"error": error.to_string()})),
+    }
+}
+
+async fn sessions(
+    State(state): State<ServerState>,
+    Query(query): Query<ListQuery>,
+) -> Json<serde_json::Value> {
+    match MemoryStore::open(&state.paths.database) {
+        Ok(store) => {
+            let result = match query
+                .query
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                Some(text) => store.search_sessions(text, query.limit.unwrap_or(20)),
+                None => store.list_sessions(query.limit.unwrap_or(20)),
+            };
+            match result {
+                Ok(sessions) => Json(json!({"sessions": sessions})),
+                Err(error) => Json(json!({"sessions": [], "error": error.to_string()})),
+            }
+        }
+        Err(error) => Json(json!({"sessions": [], "error": error.to_string()})),
+    }
+}
+
+async fn plans(
+    State(state): State<ServerState>,
+    Query(query): Query<ListQuery>,
+) -> Json<serde_json::Value> {
+    match MemoryStore::open(&state.paths.database)
+        .and_then(|store| store.list_plans(query.workspace.as_deref(), query.limit.unwrap_or(20)))
+    {
+        Ok(plans) => Json(json!({"plans": plans})),
+        Err(error) => Json(json!({"plans": [], "error": error.to_string()})),
+    }
+}
+
+async fn plan(State(state): State<ServerState>, AxumPath(id): AxumPath<String>) -> Response {
+    match MemoryStore::open(&state.paths.database).and_then(|store| store.get_plan(&id)) {
+        Ok(Some(plan)) => Json(plan).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"plan not found"})),
+        )
+            .into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+async fn checkpoints(
+    State(state): State<ServerState>,
+    AxumPath(session): AxumPath<String>,
+    Query(query): Query<ListQuery>,
+) -> Json<serde_json::Value> {
+    match MemoryStore::open(&state.paths.database)
+        .and_then(|store| store.list_checkpoints(&session, query.limit.unwrap_or(20)))
+    {
+        Ok(checkpoints) => Json(json!({"checkpoints": checkpoints})),
+        Err(error) => Json(json!({"checkpoints": [], "error": error.to_string()})),
+    }
+}
+
+async fn approvals(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    Json(json!({"approvals": state.approvals.list().await}))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+}
+
+async fn resolve_approval(
+    State(state): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<ApprovalDecision>,
+) -> Response {
+    if state.approvals.resolve(&id, body.approved).await {
+        Json(json!({"resolved": id, "approved": body.approved})).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"approval not found or already resolved"})),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangesQuery {
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+async fn changes(
+    State(state): State<ServerState>,
+    Query(query): Query<ChangesQuery>,
+) -> Json<serde_json::Value> {
+    match MemoryStore::open(&state.paths.database) {
+        Ok(store) => {
+            let workspace = query.workspace.as_deref().map(|path| {
+                PathBuf::from(path)
+                    .canonicalize()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| path.to_string())
+            });
+            let run_id = match query.run {
+                Some(run) => Some(run),
+                None => store
+                    .latest_undoable_run(workspace.as_deref())
+                    .ok()
+                    .flatten(),
+            };
+            match run_id {
+                Some(run_id) => match store.list_file_changes(&run_id, 10_000) {
+                    Ok(changes) => Json(json!({"run_id": run_id, "changes": changes})),
+                    Err(error) => {
+                        Json(json!({"run_id": run_id, "changes": [], "error": error.to_string()}))
+                    }
+                },
+                None => Json(json!({"run_id": null, "changes": []})),
+            }
+        }
+        Err(error) => Json(json!({"changes": [], "error": error.to_string()})),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UndoRequest {
+    pub run_id: String,
+    pub workspace: String,
+    /// Explicit confirmation is required; the endpoint never undoes silently.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+async fn undo(State(state): State<ServerState>, Json(body): Json<UndoRequest>) -> Response {
+    if !state.allow_writes {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"undo requires a write-enabled server"})),
+        )
+            .into_response();
+    }
+    if !body.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"undo requires confirm=true"})),
+        )
+            .into_response();
+    }
+    match MemoryStore::open(&state.paths.database).and_then(|store| {
+        tv_runtime::journal::undo_run(
+            &store,
+            PathBuf::from(&body.workspace).as_path(),
+            &body.run_id,
+        )
+    }) {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+async fn replay_recordings(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let mut recordings = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&state.paths.recordings) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(run_id) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let metadata = entry.metadata().ok();
+            let events = std::fs::read_to_string(&path)
+                .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+                .unwrap_or(0);
+            recordings.push(json!({
+                "run_id": run_id,
+                "bytes": metadata.as_ref().map(|value| value.len()).unwrap_or(0),
+                "modified_unix": metadata
+                    .and_then(|value| value.modified().ok())
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0),
+                "events": events,
+            }));
+        }
+    }
+    recordings.sort_by(|left, right| {
+        right["modified_unix"]
+            .as_u64()
+            .cmp(&left["modified_unix"].as_u64())
+    });
+    Json(json!({"recordings": recordings}))
+}
+
+async fn replay_events(
+    State(state): State<ServerState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    if run_id.is_empty()
+        || !run_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid run id"})),
+        )
+            .into_response();
+    }
+    let path = state.paths.recordings.join(format!("{run_id}.jsonl"));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let events = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect::<Vec<_>>();
+            Json(json!({"run_id": run_id, "events": events})).into_response()
+        }
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"recording not found"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn skills(
+    State(state): State<ServerState>,
+    Query(query): Query<ListQuery>,
+) -> Json<serde_json::Value> {
+    let workspace = query
+        .workspace
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let dirs = [
+        state.paths.skills.clone(),
+        workspace.join(".tv").join("skills"),
+        workspace.join(".agent").join("skills"),
+    ];
+    match SkillRegistry::load_dirs(&dirs) {
+        Ok(registry) => Json(json!({
+            "skills": registry.list().iter().map(|skill| json!({
+                "name": skill.name,
+                "description": skill.description,
+                "path": skill.path,
+                "source": skill.source,
+            })).collect::<Vec<_>>()
+        })),
+        Err(error) => Json(json!({"skills": [], "error": error.to_string()})),
+    }
+}
+
+async fn memory(
+    State(state): State<ServerState>,
+    Query(query): Query<ListQuery>,
+) -> Json<serde_json::Value> {
+    match MemoryStore::open(&state.paths.database) {
+        Ok(store) => {
+            let limit = query.limit.unwrap_or(50);
+            let result = match query
+                .query
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                Some(text) => store.search_memories(None, text, limit),
+                None => store.list_memories(limit),
+            };
+            match result {
+                Ok(records) => Json(json!({"memory": records})),
+                Err(error) => Json(json!({"memory": [], "error": error.to_string()})),
+            }
+        }
+        Err(error) => Json(json!({"memory": [], "error": error.to_string()})),
+    }
+}
+
+async fn mcp_servers(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    Json(json!({
+        "servers": state.config.mcp_servers.iter().map(|(name, server)| json!({
+            "name": name,
+            "transport": server.transport,
+            "enabled": server.enabled,
+            "command": server.command,
+            "url": server.url,
+        })).collect::<Vec<_>>()
+    }))
+}
+
+async fn tools() -> Json<serde_json::Value> {
+    let registry = ToolRegistry::builtin();
+    Json(json!({"tools": registry.definitions(&[])}))
+}
+
+async fn delegate(State(state): State<ServerState>, Json(body): Json<SubagentRequest>) -> Response {
+    if !state.allow_writes {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"delegation requires a write-enabled server"})),
+        )
+            .into_response();
+    }
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let factory =
+        SubagentFactory::new(state.config.clone(), state.paths, workspace, state.approver);
+    match factory.run(body).await {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RunRequest {
     pub task: String,
@@ -693,6 +1080,218 @@ mod run_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn plan_metrics_and_tool_endpoints_return_data_with_token() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(temp.path());
+        paths.ensure().unwrap();
+        {
+            let store = MemoryStore::open(&paths.database).unwrap();
+            let mut plan =
+                tv_core::models::Plan::new("s-1", paths.data.display().to_string(), "test plan");
+            plan.tasks.push(tv_core::models::PlanTask {
+                id: "task-1".into(),
+                title: "inspect".into(),
+                description: String::new(),
+                acceptance: vec![],
+                dependencies: vec![],
+                agent: None,
+                files: vec![],
+                status: tv_core::models::TaskStatus::Pending,
+                notes: String::new(),
+            });
+            store.save_plan(&plan).unwrap();
+            store
+                .save_session(&tv_core::models::SessionState {
+                    id: "s-1".into(),
+                    workspace: "ws".into(),
+                    profile: "engineer".into(),
+                    status: "completed".into(),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                    messages: vec![tv_core::models::Message::user("checkpoint storage")],
+                })
+                .unwrap();
+        }
+        let state = ServerState {
+            config: Config::default(),
+            paths,
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: Some("secret".into()),
+            allow_writes: false,
+            approvals: ApprovalBroker::default(),
+        };
+        let app = router(state);
+        for uri in [
+            "/v1/metrics",
+            "/v1/plans",
+            "/v1/tools",
+            "/v1/sessions?query=checkpoint",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+        let body = to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/plans")
+                        .header("authorization", "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            64 * 1024,
+        )
+        .await
+        .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["plans"].as_array().unwrap().len(), 1);
+        let tools = to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/tools")
+                        .header("authorization", "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            256 * 1024,
+        )
+        .await
+        .unwrap();
+        let tools: Value = serde_json::from_slice(&tools).unwrap();
+        assert!(tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "edit_file"));
+        let unauthorized = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/plans")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn undo_replay_and_catalog_endpoints_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(temp.path());
+        paths.ensure().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("a.txt");
+        std::fs::write(&file, "new").unwrap();
+        {
+            let store = MemoryStore::open(&paths.database).unwrap();
+            store
+                .record_file_change(
+                    "run-undo",
+                    "session-undo",
+                    &file.to_string_lossy(),
+                    "write",
+                    true,
+                    Some(b"old"),
+                    Some(b"new"),
+                )
+                .unwrap();
+            std::fs::create_dir_all(&paths.recordings).unwrap();
+            std::fs::write(
+                paths.recordings.join("run-undo.jsonl"),
+                "{\"type\":\"tv.run_started\"}\n",
+            )
+            .unwrap();
+        }
+        let state = ServerState {
+            config: Config::default(),
+            paths,
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: Some("secret".into()),
+            allow_writes: true,
+            approvals: ApprovalBroker::default(),
+        };
+        let app = router(state);
+        let changes = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/changes?run=run-undo")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changes.status(), StatusCode::OK);
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/replay/run-undo")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        for uri in ["/v1/skills", "/v1/memory", "/v1/mcp", "/v1/replay"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+        let undo = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/undo")
+                    .header("authorization", "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "run_id": "run-undo",
+                            "workspace": workspace.to_string_lossy(),
+                            "confirm": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undo.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
     }
 
     #[tokio::test]

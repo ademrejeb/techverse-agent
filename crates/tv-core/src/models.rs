@@ -287,6 +287,273 @@ impl AgentMode {
     }
 }
 
+/// Explicit execution lifecycle of one agent run. The runtime only moves
+/// through transitions allowed by [`AgentState::can_transition`], so a crash
+/// cannot leave a run claiming a state it never reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentState {
+    #[default]
+    Idle,
+    Understanding,
+    Planning,
+    AwaitingApproval,
+    Executing,
+    WaitingForTools,
+    Delegating,
+    Verifying,
+    Recovering,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl AgentState {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentState::Idle => "idle",
+            AgentState::Understanding => "understanding",
+            AgentState::Planning => "planning",
+            AgentState::AwaitingApproval => "awaiting-approval",
+            AgentState::Executing => "executing",
+            AgentState::WaitingForTools => "waiting-for-tools",
+            AgentState::Delegating => "delegating",
+            AgentState::Verifying => "verifying",
+            AgentState::Recovering => "recovering",
+            AgentState::Completed => "completed",
+            AgentState::Failed => "failed",
+            AgentState::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            AgentState::Completed | AgentState::Failed | AgentState::Cancelled
+        )
+    }
+
+    pub fn can_transition(self, next: AgentState) -> bool {
+        use AgentState::*;
+        if self == next {
+            return true;
+        }
+        let allowed: &[AgentState] = match self {
+            Idle => &[Understanding, Planning, Executing, Cancelled],
+            Understanding => &[Planning, Executing, Recovering, Failed, Cancelled],
+            Planning => &[AwaitingApproval, Executing, Failed, Cancelled],
+            AwaitingApproval => &[Executing, Failed, Cancelled],
+            Executing => &[
+                WaitingForTools,
+                Delegating,
+                Verifying,
+                Recovering,
+                Completed,
+                Failed,
+                Cancelled,
+            ],
+            WaitingForTools => &[Executing, Recovering, Failed, Cancelled],
+            Delegating => &[Executing, Recovering, Failed, Cancelled],
+            Verifying => &[Executing, Recovering, Completed, Failed, Cancelled],
+            Recovering => &[Executing, Verifying, Completed, Failed, Cancelled],
+            Completed | Failed | Cancelled => &[],
+        };
+        allowed.contains(&next)
+    }
+}
+
+/// Validated state holder. Transitions that skip lifecycle guarantees are
+/// rejected instead of silently persisted.
+#[derive(Debug, Clone, Default)]
+pub struct StateMachine {
+    pub state: AgentState,
+    pub history: Vec<AgentState>,
+}
+
+impl StateMachine {
+    pub fn new() -> Self {
+        Self {
+            state: AgentState::Idle,
+            history: vec![AgentState::Idle],
+        }
+    }
+
+    pub fn transition(&mut self, next: AgentState) -> crate::TvResult<()> {
+        if !self.state.can_transition(next) {
+            return Err(crate::TvError::Config(format!(
+                "invalid agent state transition {} -> {}",
+                self.state.label(),
+                next.label()
+            )));
+        }
+        if self.state != next {
+            self.state = next;
+            self.history.push(next);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Blocked,
+    Completed,
+    Abandoned,
+}
+
+impl TaskStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskStatus::Pending => "pending",
+            TaskStatus::InProgress => "in-progress",
+            TaskStatus::Blocked => "blocked",
+            TaskStatus::Completed => "completed",
+            TaskStatus::Abandoned => "abandoned",
+        }
+    }
+    pub fn is_done(self) -> bool {
+        matches!(self, TaskStatus::Completed | TaskStatus::Abandoned)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanStatus {
+    #[default]
+    Draft,
+    Active,
+    Completed,
+    Abandoned,
+}
+
+impl PlanStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlanStatus::Draft => "draft",
+            PlanStatus::Active => "active",
+            PlanStatus::Completed => "completed",
+            PlanStatus::Abandoned => "abandoned",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Plan {
+    pub id: String,
+    pub session_id: String,
+    pub workspace: String,
+    pub goal: String,
+    #[serde(default)]
+    pub status: PlanStatus,
+    #[serde(default)]
+    pub revision: u32,
+    #[serde(default)]
+    pub tasks: Vec<PlanTask>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Plan {
+    pub fn new(
+        session_id: impl Into<String>,
+        workspace: impl Into<String>,
+        goal: impl Into<String>,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.into(),
+            workspace: workspace.into(),
+            goal: goal.into(),
+            status: PlanStatus::Active,
+            revision: 1,
+            tasks: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    pub fn pending_tasks(&self) -> impl Iterator<Item = &PlanTask> {
+        self.tasks.iter().filter(|task| !task.status.is_done())
+    }
+
+    pub fn completion_report(&self) -> String {
+        let total = self.tasks.len();
+        let done = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Completed)
+            .count();
+        let blocked = self
+            .tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Blocked)
+            .count();
+        format!("{done}/{total} tasks completed, {blocked} blocked")
+    }
+}
+
+/// One mutated workspace file recorded before/after a tool call. Metadata is
+/// kept for listing; the optional before-content blob enables undo without
+/// storing large binaries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChange {
+    pub id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub path: String,
+    pub kind: String,
+    pub before_exists: bool,
+    pub before_sha256: Option<String>,
+    pub after_sha256: Option<String>,
+    pub before_size: u64,
+    pub has_content: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// One durable snapshot of a run. Checkpoints are written between iterations so
+/// an interrupted process can resume from the last completed tool call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub workspace: String,
+    pub label: String,
+    pub state: AgentState,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub conversation: Vec<Message>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Logical model role. Roles are resolved to concrete models through
+/// `[roles]` in the configuration and fall back to profile/model routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentRole {
@@ -462,4 +729,55 @@ pub struct SessionState {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub messages: Vec<Message>,
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn state_machine_rejects_skipping_execution() {
+        let mut machine = StateMachine::new();
+        machine.transition(AgentState::Understanding).unwrap();
+        assert!(machine.transition(AgentState::Completed).is_err());
+        machine.transition(AgentState::Executing).unwrap();
+        machine.transition(AgentState::WaitingForTools).unwrap();
+        machine.transition(AgentState::Executing).unwrap();
+        machine.transition(AgentState::Verifying).unwrap();
+        machine.transition(AgentState::Completed).unwrap();
+        assert_eq!(machine.history.last().copied(), Some(AgentState::Completed));
+        assert!(machine.transition(AgentState::Executing).is_err());
+    }
+
+    #[test]
+    fn plan_completion_counts_only_completed_tasks() {
+        let mut plan = Plan::new("session", "/repo", "ship it");
+        plan.tasks.push(PlanTask {
+            id: "task-1".into(),
+            title: "inspect".into(),
+            description: String::new(),
+            acceptance: vec!["files read".into()],
+            dependencies: vec![],
+            agent: None,
+            files: vec![],
+            status: TaskStatus::Completed,
+            notes: String::new(),
+        });
+        plan.tasks.push(PlanTask {
+            id: "task-2".into(),
+            title: "patch".into(),
+            status: TaskStatus::Blocked,
+            ..plan.tasks[0].clone()
+        });
+        assert_eq!(plan.completion_report(), "1/2 tasks completed, 1 blocked");
+        assert_eq!(plan.pending_tasks().count(), 1);
+    }
+
+    #[test]
+    fn roles_have_default_profiles() {
+        assert_eq!(AgentRole::parse("planner"), Some(AgentRole::Planner));
+        assert_eq!(AgentRole::Planner.profile(), "architect");
+        assert_eq!(AgentRole::Reviewer.profile(), "reviewer");
+        assert_eq!(AgentRole::parse("nonsense"), None);
+    }
 }
