@@ -25,3 +25,4 @@ desktop/src-tauri/gen/
 .certs/
 .bench-home/
 .bench-gemma/
+.release/
