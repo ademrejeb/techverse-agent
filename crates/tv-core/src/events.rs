@@ -48,6 +48,12 @@ pub enum RunEvent {
     Error {
         message: String,
     },
+    Hook {
+        event: String,
+        success: bool,
+        blocked: bool,
+        output: String,
+    },
     RunFinished {
         status: String,
         answer: String,

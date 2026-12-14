@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +152,12 @@ pub struct ProviderCapabilities {
     pub rerank: bool,
     pub model_listing: bool,
     pub prompt_caching: bool,
+    /// Provider exposes an explicit reasoning/thinking control.
+    #[serde(default)]
+    pub reasoning: bool,
+    /// Provider supports multiple tool calls in one assistant message.
+    #[serde(default)]
+    pub parallel_tool_calls: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +289,71 @@ impl AgentMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum AgentRole {
+    Default,
+    Planner,
+    Coder,
+    Reviewer,
+    Fast,
+    Explorer,
+    Debugger,
+    Summarizer,
+    Commit,
+    Vision,
+    Embedding,
+}
+
+impl AgentRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentRole::Default => "default",
+            AgentRole::Planner => "planner",
+            AgentRole::Coder => "coder",
+            AgentRole::Reviewer => "reviewer",
+            AgentRole::Fast => "fast",
+            AgentRole::Explorer => "explorer",
+            AgentRole::Debugger => "debugger",
+            AgentRole::Summarizer => "summarizer",
+            AgentRole::Commit => "commit",
+            AgentRole::Vision => "vision",
+            AgentRole::Embedding => "embedding",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "default" => AgentRole::Default,
+            "planner" => AgentRole::Planner,
+            "coder" => AgentRole::Coder,
+            "reviewer" => AgentRole::Reviewer,
+            "fast" => AgentRole::Fast,
+            "explorer" => AgentRole::Explorer,
+            "debugger" => AgentRole::Debugger,
+            "summarizer" => AgentRole::Summarizer,
+            "commit" => AgentRole::Commit,
+            "vision" => AgentRole::Vision,
+            "embedding" => AgentRole::Embedding,
+            _ => return None,
+        })
+    }
+    /// Default agent profile used when a subagent is delegated this role.
+    pub fn profile(self) -> &'static str {
+        match self {
+            AgentRole::Default | AgentRole::Coder => "engineer",
+            AgentRole::Planner => "architect",
+            AgentRole::Reviewer => "reviewer",
+            AgentRole::Fast => "fast",
+            AgentRole::Explorer => "explorer",
+            AgentRole::Debugger => "debugger",
+            AgentRole::Summarizer => "summarizer",
+            AgentRole::Commit => "commit",
+            AgentRole::Vision => "vision",
+            AgentRole::Embedding => "engineer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PermissionLevel {
     ReadOnly,
     WorkspaceWrite,
@@ -298,6 +370,9 @@ pub enum SandboxMode {
     Auto,
     Strict,
     Docker,
+    /// Windows AppContainer/Windows Sandbox API isolation (no admin), using
+    /// the `sandboxrs-windows` backend. Unsupported on other platforms.
+    AppContainer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +421,14 @@ pub struct RunReport {
     pub tool_calls: u32,
     #[serde(default)]
     pub tool_names: Vec<String>,
+    /// Validated lifecycle states visited by this run, oldest first.
+    #[serde(default)]
+    pub states: Vec<AgentState>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    /// Non-fatal warnings such as hook failures or fallback decisions.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub verification: Vec<VerificationResult>,
     pub context: ContextReport,
     pub started_at: DateTime<Utc>,

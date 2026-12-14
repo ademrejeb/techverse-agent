@@ -9,8 +9,35 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use tv_core::events::EventEnvelope;
-use tv_core::models::{MemoryRecord, RunReport, SessionState};
+use tv_core::models::{
+    AgentState, Checkpoint, FileChange, MemoryRecord, Plan, PlanStatus, PlanTask, RunReport,
+    SessionState, TaskStatus,
+};
 use tv_core::{TvError, TvResult};
+
+/// Local schema version. Increment when a migration is added; migrations are
+/// applied in order and recorded with `PRAGMA user_version`.
+pub const SCHEMA_VERSION: i64 = 3;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct UsageSummary {
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub iterations: u64,
+    pub tool_calls: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModelUsage {
+    pub model: String,
+    pub provider: String,
+    pub runs: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
 
 #[derive(Clone)]
 pub struct MemoryStore {
@@ -25,7 +52,7 @@ impl MemoryStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path).map_err(storage)?;
-        Self::initialize(conn)
+        Self::initialize_with_backup(Some(path), conn)
     }
 
     pub fn in_memory() -> TvResult<Self> {
@@ -39,10 +66,26 @@ impl MemoryStore {
     }
 
     fn initialize(conn: Connection) -> TvResult<Self> {
+        Self::initialize_with_backup(None, conn)
+    }
+
+    fn initialize_with_backup(path: Option<&Path>, conn: Connection) -> TvResult<Self> {
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if version > 0 && version < SCHEMA_VERSION {
+            if let Some(path) = path {
+                let backup = path.with_extension(format!("db.bak-v{version}"));
+                if !backup.exists() {
+                    std::fs::copy(path, &backup)?;
+                }
+            }
+        }
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY,
                 project TEXT,
@@ -103,9 +146,76 @@ impl MemoryStore {
                 updated_at TEXT NOT NULL,
                 state_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS plans (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                plan_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_plans_workspace ON plans(workspace, updated_at);
+            CREATE TABLE IF NOT EXISTS plan_tasks (
+                id TEXT PRIMARY KEY,
+                plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                task_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_plan_tasks_plan ON plan_tasks(plan_id, position);
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                label TEXT NOT NULL,
+                state TEXT NOT NULL,
+                plan_id TEXT,
+                conversation_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id);
+            CREATE TABLE IF NOT EXISTS run_metrics (
+                run_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                cost_usd REAL NOT NULL,
+                iterations INTEGER NOT NULL,
+                tool_calls INTEGER NOT NULL,
+                started_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_run_metrics_model ON run_metrics(model);
+            CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(id UNINDEXED, workspace, content);
+            CREATE TABLE IF NOT EXISTS file_changes (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                before_exists INTEGER NOT NULL,
+                before_sha256 TEXT,
+                after_sha256 TEXT,
+                before_size INTEGER NOT NULL,
+                before_content BLOB,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_file_changes_run ON file_changes(run_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_file_changes_path ON file_changes(path, created_at);
             "#,
         )
         .map_err(storage)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(storage)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             ann_clusters: 32,
@@ -464,6 +574,25 @@ impl MemoryStore {
             ],
         )
         .map_err(storage)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO run_metrics
+             (run_id, session_id, model, provider, status, input_tokens, output_tokens, cost_usd, iterations, tool_calls, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                report.run_id,
+                report.session_id,
+                report.model,
+                report.provider,
+                report.status,
+                report.usage.input_tokens as i64,
+                report.usage.output_tokens as i64,
+                report.usage.cost_usd.unwrap_or(0.0),
+                report.iterations as i64,
+                report.tool_calls as i64,
+                report.started_at.to_rfc3339(),
+            ],
+        )
+        .map_err(storage)?;
         Ok(())
     }
 
@@ -523,6 +652,29 @@ impl MemoryStore {
             ],
         )
         .map_err(storage)?;
+        let content = session
+            .messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message.role,
+                    tv_core::models::Role::User | tv_core::models::Role::Assistant
+                )
+            })
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        conn.execute("DELETE FROM session_fts WHERE id = ?1", params![session.id])
+            .map_err(storage)?;
+        conn.execute(
+            "INSERT INTO session_fts (id, workspace, content) VALUES (?1, ?2, ?3)",
+            params![
+                session.id,
+                session.workspace,
+                tv_core::util::truncate_chars(&content, 400_000)
+            ],
+        )
+        .map_err(storage)?;
         Ok(())
     }
 
@@ -543,18 +695,37 @@ impl MemoryStore {
     pub fn list_sessions(&self, limit: usize) -> TvResult<Vec<SessionState>> {
         let conn = self.conn.lock().map_err(lock_error)?;
         let mut statement = conn
-            .prepare("SELECT state_json FROM sessions ORDER BY updated_at DESC LIMIT ?1")
+            .prepare("SELECT state_json, status FROM sessions ORDER BY updated_at DESC LIMIT ?1")
             .map_err(storage)?;
         let rows = statement
-            .query_map(params![limit.max(1) as i64], |row| row.get::<_, String>(0))
+            .query_map(params![limit.max(1) as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(storage)?;
         let mut sessions = Vec::new();
         for row in rows {
-            let text = row.map_err(storage)?;
-            sessions.push(serde_json::from_str(&text)?);
+            let (text, status) = row.map_err(storage)?;
+            let mut session: SessionState = serde_json::from_str(&text)?;
+            session.status = status;
+            sessions.push(session);
         }
         Ok(sessions)
     }
+}
+
+fn parse_state(value: &str) -> AgentState {
+    serde_json::from_value(serde_json::Value::String(value.to_string())).unwrap_or(AgentState::Idle)
+}
+
+fn session_status(conn: &Connection, id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT status FROM sessions WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
 }
 
 fn insert_embedding(
@@ -821,6 +992,9 @@ mod tests {
             iterations: 1,
             tool_calls: 0,
             tool_names: vec![],
+            states: vec![],
+            plan_id: None,
+            warnings: vec![],
             verification: vec![],
             context: ContextReport::default(),
             started_at: Utc::now(),

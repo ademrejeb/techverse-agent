@@ -2,11 +2,63 @@
 [execution]
 verification_commands = ["cargo test"]
 approval = "ask"
+# Hard wall-clock limit for one run (seconds; 0 disables).
+max_duration_seconds = 1800
+# Persist a resumable checkpoint every N iterations.
+checkpoint_every = 2
+# Ask the model to keep a durable plan for complex work.
+auto_plan = true
+# Bounded delegation to subagents.
+max_delegations = 4
+max_verification_rounds = 2
+
+[context]
+# Compact history after this fraction of the input budget.
+compaction_threshold = 0.85
+# Maximum characters of one tool result given back to the model.
+tool_result_chars = 24000
 
 [security]
 permission = "workspace-write"
 denied_commands = ["rm", "del", "format", "shutdown"]
+# off | process | auto | strict | docker | app-container (Windows)
 sandbox = "auto"
 sandbox_memory_mb = 2048
 sandbox_cpu_seconds = 300
 sandbox_max_processes = 64
+# Fail closed when the selected backend cannot enforce network isolation.
+# Bubblewrap (Linux) and Docker enforce it; the process backend does not.
+require_network_isolation = false
+# Windows AppContainer: extra read-only roots (ACL grants are recursive; keep narrow)
+# appcontainer_read_roots = ["C:\\Users\\me\\.cargo\\bin"]
+
+# Resolve logical roles to concrete models (keys from `tv models`).
+[roles]
+# planner = "ollama/qwen2.5-coder:7b"
+# reviewer = "anthropic/claude-sonnet-4"
+# summarizer = "ollama/qwen2.5-coder:7b"
+
+# Language servers. Without explicit entries, well-known binaries on PATH are
+# probed. rust-analyzer, typescript-language-server, pyright-langserver, gopls,
+# clangd, jdtls, omnisharp and lua-language-server are recognised.
+[lsp]
+enabled = true
+auto_discover = true
+startup_timeout_seconds = 15
+request_timeout_seconds = 10
+# Apply LSP formatting edits after successful file-tool writes (opt-in).
+format_on_write = false
+
+# [lsp.servers.rust]
+# command = "rust-analyzer"
+# args = []
+# extensions = ["rs"]
+
+# Lifecycle hooks. Commands run in the workspace with a filtered environment
+# and receive TV_EVENT, TV_RUN_ID, TV_SESSION_ID, TV_WORKSPACE and TV_TOOL_NAME.
+# failure = "warn" | "block" | "ignore"
+# [[hooks.hooks]]
+# event = "before-tool"
+# command = "cargo fmt --check"
+# timeout_seconds = 30
+# failure = "warn"

@@ -87,3 +87,80 @@ multi-user service. The suite console adds a separate optional
 controls over HTTP are not yet implemented. The suite launcher proxies
 `/api/agent/status` and `/api/agent/run` to this API and keeps the token
 server-side.
+
+### `GET /v1/metrics`
+
+Usage summary and per-model aggregation from `run_metrics`, plus the local
+schema version.
+
+### `GET /v1/sessions?query=&limit=`
+
+Recent sessions, or FTS-backed session search when `query` is present.
+
+### `GET /v1/plans?workspace=&limit=`
+
+Durable plans, newest first. `GET /v1/plans/{id}` returns one plan with tasks,
+acceptance criteria and notes.
+
+### `GET /v1/checkpoints/{session}?limit=`
+
+Recovery checkpoints for a session. Each contains the validated lifecycle
+state, plan id and a redacted conversation snapshot.
+
+### `GET /v1/tools`
+
+Registered tools with their JSON schemas. Profiles still restrict what a run may
+call; this endpoint is introspection.
+
+### `POST /v1/agents/delegate`
+
+Runs one subagent. Body is a `SubagentRequest`:
+
+```json
+{
+  "role": "explorer",
+  "task": "trace the auth middleware",
+  "isolate": false,
+  "max_iterations": 8
+}
+```
+
+Read-only roles share the workspace; write roles create a detached Git worktree
+and return a unified patch plus the worktree path. Requires a write-enabled
+server. Delegation is non-recursive and budgeted.
+
+### Approvals
+
+A write-enabled server queues tool approvals instead of auto-approving them.
+
+- `GET /v1/approvals` returns pending items with tool, summary, risk, command,
+  path and age.
+- `POST /v1/approvals/{id}` with `{"approved": true|false}` resolves one.
+
+Unanswered approvals deny after ten minutes. The desktop client polls this
+list during a streaming run and shows an approval dialog.
+
+### Workspace changes and undo
+
+- `GET /v1/changes?run=&workspace=` returns journaled file changes (kind, path,
+  before/after hashes, whether before-content is stored). Without `run` it uses
+  the newest undoable run for the workspace.
+- `POST /v1/undo` requires a write-enabled server and
+  `{"run_id": "...", "workspace": "...", "confirm": true}`. Files changed after
+  the run are reported as conflicts and left untouched.
+
+### Replay
+
+- `GET /v1/replay` lists local recordings with run id, bytes, timestamp and
+  event count.
+- `GET /v1/replay/{run_id}` returns the parsed event timeline.
+
+### Catalog
+
+`GET /v1/skills`, `GET /v1/memory?query=&limit=`, `GET /v1/mcp` expose installed
+skills, project memory and configured MCP transports for the desktop catalog.
+
+### Rate limiting
+
+All routes except `/health` are limited to 240 requests per minute per server
+process. Exceeding it returns `429` with a retry hint.

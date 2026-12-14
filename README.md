@@ -39,12 +39,19 @@ runtime as the product:
 | Cargo workspace, core contracts, config, credentials | Implemented | `cargo test --workspace` |
 | OpenAI-compatible provider, Anthropic, Ollama | Implemented | provider unit tests with a mock HTTP server |
 | Model discovery, registry, routing, escalation | Implemented | router tests + live provider discovery command |
-| Agent state loop, context budgets, tool loop | Implemented | end-to-end test with a mock model |
+| Agent state machine, context budgets, tool loop | Implemented | typed lifecycle + end-to-end mock-model tests |
+| Durable plans, tasks, checkpoints, crash recovery | Implemented | schema v2 + plan/checkpoint/resume tests |
+| Role routing, fallback models, compaction | Implemented | `[roles]`, fallback warnings, context-pressure tests |
+| Editing toolchain (hashline, patches, git, atomic writes) | Implemented | patch/edit/validation tests |
 | Streaming CLI + SSE API (SSE providers) | Implemented | provider/runtime/CLI/server streaming tests |
 | Optional semantic memory | Implemented | provider embeddings + IVF ANN + runtime injection tests |
-| OS sandbox | Implemented | Windows Job Object / Unix rlimits / Linux bwrap / optional Docker; sandbox tests |
+| OS sandbox | Implemented | Windows AppContainer/Job Object, Unix rlimits, Linux bwrap, optional Docker; live AppContainer + sandbox tests |
 | Offline harness eval + trajectory suites | Implemented | `tv eval`, `tv eval --suite`, mock suite test |
-| Workspace tools (read/list/search/write/run/git) | Implemented | tool tests |
+| Workspace tools (read/list/search/edit/patch/git/run) | Implemented | tool tests |
+| LSP client + tools (diagnostics/definition/references/hover/symbols/rename/actions/format) | Implemented | fake-server test; explicit fallback when unavailable |
+| Subagents with Git-worktree isolation | Implemented | delegation budget + worktree/patch flow |
+| Lifecycle hooks | Implemented | hook timeout/block/warn tests |
+| Loopback API for plans/tasks/checkpoints/metrics | Implemented | server handlers share the same store |
 | Approval policy and path safety | Implemented | policy/tool tests |
 | Skills (`SKILL.md` frontmatter, local/git install, update, remote registry with SHA-256 + Ed25519 signatures) | Implemented | parser/install/registry/signature tests |
 | MCP stdio + HTTP (initialize, tools/list, tools/call) | Implemented | HTTP MCP integration test |
@@ -52,10 +59,11 @@ runtime as the product:
 | TRICS adapter (status/editor/search/impact) | Implemented | contract parsing test + live probe |
 | Replay adapter (event ingest + local fallback) | Implemented | HTTP ingest test |
 | TechVerse `tech-debt` adapter | Implemented, optional | JSON contract parsing test |
-| CLI (`init`, `doctor`, `run`, `plan`, `chat`, providers, models, skills, MCP, memory, replay, config, serve) | Implemented | CLI offline smoke test |
+| CLI (`init`, `doctor`, tasks, tools, run, plan, chat, review, diff, resume, export, restore, hooks, lsp, providers, models, skills, MCP, memory, replay, config, serve) | Implemented | CLI offline smoke test |
 | Local HTTP API for editors | Implemented | server health test |
-| Interactive Ratatui agent TUI | Implemented | streaming chat, tool approvals, slash commands; live task verified through a PTY |
+| Interactive Ratatui agent TUI | Implemented | sidebar/inspector/status layout, approvals, slash commands, 120×40…48×12 render tests |
 | VS Code thin client + TRICS diagnostics/impact | Implemented (plain JS) | static extension; diagnostics map TRICS editor protocol |
+| Tauri 2 desktop shell | Implemented (MVP) | `desktop/`; frontend build, Tauri check, release exe, live UI run against `tv serve` |
 | Prompt caching and MCP OAuth | Implemented where the provider/server supports it | Anthropic cache markers, OpenAI automatic, OAuth client-credentials + reconnect |
 
 Nothing in the repository is a mock success response. Unavailable integrations
@@ -95,7 +103,7 @@ flowchart LR
 
 ## Install
 
-Requires stable Rust (the workspace declares Rust 1.85+).
+Requires stable Rust (the workspace declares Rust 1.90+).
 
 ```bash
 git clone https://github.com/ademrejeb/techverse-agent.git
@@ -279,12 +287,61 @@ Every run has a token budget. The context engine:
 harness does **not** claim a local model becomes frontier-class; it makes the
 model's task smaller and verifies the result.
 
+## Plugins
+
+A plugin manifest declares an MCP server; the existing MCP client owns the
+connection, approvals, allowlist and validation. See
+[docs/plugins.md](docs/plugins.md).
+
+```bash
+tv plugins
+tv plugins install ./my-plugin --sha256 <hash> --public-key <base64-key>
+tv plugins validate ./my-plugin/plugin.toml --public-key <base64-key>
+tv plugins remove my-plugin --yes
+```
+
+Installs are copied file-by-file, reject symlinks and oversized trees, and
+verify a detached Ed25519 signature when `--public-key` is supplied.
+
+## Undo and approval
+
+File tools journal before-content and hash pairs. `tv undo` previews and restores
+the newest run; `/undo` in the TUI and the desktop Changes screen do the same.
+Undo refuses files that changed after the run. Shell and Git operations are not
+journaled.
+
+`tv serve --allow-writes` no longer auto-approves shell/write actions: it queues
+them at `GET /v1/approvals`, and the desktop shows an approval dialog. A decision
+is posted to `POST /v1/approvals/{id}`. Unanswered approvals deny after 10
+minutes.
+
+## Desktop
+
+`desktop/` is a Tauri 2 + React shell over the same loopback API. Start
+`tv serve`, run `npm install && npm run tauri dev` in `desktop/`, then enter the
+API URL and bearer token in Settings. Screenshots: [workspace](docs/assets/desktop-workspace.png),
+[plan](docs/assets/desktop-plan.png), [usage](docs/assets/desktop-usage.png).
+TUI snapshot: [120×40](docs/assets/tui-120x40.png).
+
 ## Tools and safety
 
-Built-in tools: `read_file`, `list_dir`, `search_text`, `write_file`,
-`run_command`, `git_status`, `git_diff`, `load_skill`, `vaulta_search`,
-`trics_status`, `trics_search`, `trics_impact`, `techverse_analyze`,
-`replay_status`, plus MCP-discovered tools.
+Built-in tools: `read_file`, `read_multiple_files`, `list_dir`, `glob`,
+`find_files`, `file_info`, `search_text`, `write_file`, `edit_file`,
+`edit_lines`, `apply_patch`, `move_file`, `delete_file`, `run_command`,
+`git_status`, `git_diff`, `git_log`, `git_show`, `git_branch`, `git_checkout`,
+`git_stage`, `git_unstage`, `git_commit`, `git_worktree`, `update_plan`,
+`task_update`, `task_list`, `remember`, `lsp_diagnostics`, `lsp_definition`,
+`lsp_references`, `lsp_hover`, `lsp_symbols`, `lsp_rename`,
+`lsp_code_actions`, `lsp_format`, `lsp_workspace_diagnostics`, `delegate_agent`,
+`mcp_list_resources`, `mcp_read_resource`, `mcp_list_prompts`, `mcp_get_prompt`,
+`load_skill`,
+`vaulta_search`, `trics_status`, `trics_search`, `trics_impact`,
+`techverse_analyze`, `replay_status`, plus MCP-discovered tools.
+
+Argument objects are validated against the declared JSON Schema before
+execution. Invalid calls are returned to the model for repair and never counted
+as executed. Existing files cannot be blindly overwritten: pass
+`expected_sha256` from `read_file` or `overwrite=true`.
 
 - All filesystem paths are resolved inside the workspace; `..` and symlink
   escapes are rejected.
@@ -296,10 +353,11 @@ Built-in tools: `read_file`, `list_dir`, `search_text`, `write_file`,
 - Plan/review/research modes are read-only.
 - Tool results and recorded events are redacted for common credential patterns.
 
-Commands run in a best-effort OS sandbox by default: a Windows Job Object with
-memory/process limits, Unix rlimits with memory/CPU limits, or Linux bubblewrap
-when available. It is not a container; network/filesystem isolation is only
-claimed for the bwrap backend. See [docs/security.md](docs/security.md).
+Commands run in an OS sandbox by default: Windows AppContainer (`app-container`)
+or a Job Object with memory/process limits, Unix rlimits with memory/CPU limits,
+Linux bubblewrap when available, or Docker. AppContainer, bwrap and Docker have
+a real filesystem boundary; the process/Job Object backend does not, and
+`require_network_isolation` refuses it. See [docs/security.md](docs/security.md).
 
 ## Semantic memory and sandboxing
 
@@ -325,7 +383,7 @@ Commands are sandboxed by default:
 
 ```toml
 [security]
-sandbox = "auto"            # off | process | auto | strict | docker
+sandbox = "auto"            # off | process | auto | strict | docker | app-container
 # sandbox_docker_image = "rust:1.85-bookworm"
 sandbox_memory_mb = 2048
 sandbox_cpu_seconds = 300
@@ -333,9 +391,12 @@ sandbox_max_processes = 64
 ```
 
 `auto` uses bubblewrap on Linux when installed, otherwise the process sandbox.
-`strict` requires bubblewrap and is Linux-only. Windows uses a Job Object;
-Unix uses `RLIMIT_AS`/`RLIMIT_CPU` and no-new-privileges. The process backend
-does not enforce filesystem or network isolation.
+`strict` requires bubblewrap on Linux, otherwise Windows Sandbox API/AppContainer
+on Windows, otherwise Docker Desktop in Linux-container mode. `app-container`
+selects the no-admin Windows AppContainer backend explicitly. Windows AppContainer
+provides a filesystem boundary and no network capabilities; outside writes are
+denied. The process backend does not enforce filesystem or network isolation, so
+`security.require_network_isolation = true` refuses it.
 
 ## Skills
 
@@ -483,8 +544,22 @@ More docs:
 - `tv eval` checks harness invariants offline; it is not a model-quality or
   trajectory benchmark. No LLM quality benchmark is claimed.
 - MCP supports stdio, HTTP JSON-RPC, session-id propagation and OAuth
-  client-credentials. Interactive authorization-code OAuth and resumable HTTP
-  reconnects are not implemented.
+  client-credentials. Interactive authorization-code OAuth, resumable HTTP
+  reconnects and MCP resources/prompts are not implemented.
+- LSP is one cold start per query and exposes file diagnostics, not
+  workspace-wide pull diagnostics; formatting/rename return edits instead of
+  applying them.
+- Durable plans depend on the model calling `update_plan`; a complex run that
+  never plans is reported with a warning, never with a fabricated plan.
+- Hooks are trusted local commands. They run with a filtered environment but
+  outside the sandbox; `failure = "block"` can veto a tool but cannot bypass
+  approvals.
+- Subagent write roles require Git and return a patch; patches are not applied
+  automatically.
+- The desktop shell has approval dialogs, replay timeline, recorded changes/undo
+  and an NSIS installer. The installer is updater-signed with a local key, not
+  Authenticode-signed with a trusted certificate. It talks to a loopback server
+  the user starts separately.
 - The VS Code extension is a thin client; diagnostics and impact are delegated
   to the read-only TRICS editor/Atlas protocol, not reimplemented.
 - Docker sandboxing requires Docker Desktop/Engine in **Linux-container mode**
@@ -495,13 +570,14 @@ More docs:
 
 ## Roadmap
 
-1. Resumable tool calls and approval callbacks in the streaming API.
-2. Provider-native structured outputs and prompt-cache prefixes.
-3. Local hardware profiler and model-fit recommendations.
-4. Remote skill registry discovery, signature policy and marketplace packaging.
-5. Evaluation harness with recorded trajectories and regression gates.
-6. Container/AppContainer-grade sandbox and network egress enforcement.
-7. Docker Lens summary in the TUI through TRICS's read-only contract.
+1. Trusted Authenticode/notarization certificates for release installers.
+2. Stronger per-plugin isolation and a signed plugin marketplace.
+3. LSP code-action application and workspace diagnostic aggregation UI.
+4. Recorded model comparisons on the new fixture suite (fixtures and runner
+   exist; no credentialed model run is claimed).
+5. Per-agent credentials, plugin isolation and configurable network egress.
+6. Resumable tool calls and approval callbacks in the streaming API.
+7. AppContainer compatibility coverage for older Windows builds.
 
 ## License
 

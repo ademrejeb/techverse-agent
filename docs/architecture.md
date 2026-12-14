@@ -84,14 +84,41 @@ return their own defaults.
 ### `tv-runtime`
 
 - Agent loop: context -> model -> tool calls -> tool results -> model, bounded
-  by iterations, tool calls, tokens and cost. Providers with SSE stream content
-  through an optional sink while still returning a complete assistant message.
+  by iterations, tool calls, tokens, cost and wall-clock time. Providers with
+  SSE stream content through an optional sink while still returning a complete
+  assistant message. A cooperative cancel flag is checked between model and
+  tool steps.
+- Lifecycle: `AgentState` with validated transitions (see below), persisted in
+  the run report and in session status.
+- Durable plans/tasks (`update_plan`, `task_update`, `task_list`) and resumable
+  checkpoints every N iterations. A complex run with pending tasks is reported
+  `incomplete`, never `completed`.
+- Context pressure triggers one summarization pass; `/compact` does the same on
+  demand for a persisted session.
+- Model roles (`[roles]`) resolve planner/coder/reviewer/fast/explorer/
+  debugger/summarizer/commit/vision/embedding; provider failure tries fallback
+  models and records the decision in warnings and events.
+- Weak local models get a compact instruction set, an essential tool subset and
+  smaller tool-result/output caps.
 - `tv eval` runs offline invariant checks by default; `tv eval --suite` runs
   real model trajectories with scored expectations.
 - Context normalization prevents orphan tool results and incomplete assistant
   tool-call groups from reaching a provider.
-- Tools: filesystem, search, git, sandboxed process execution, skills,
-  ecosystem adapters, MCP proxies.
+- Tools: hashline reads, anchored edits, unified patches, atomic writes,
+  glob/find/file-info, git (log/show/branch/checkout/stage/commit/worktree),
+  sandboxed process execution, LSP, subagent delegation, plan/memory tools,
+  skills, ecosystem adapters, MCP proxies. Arguments are JSON-Schema validated
+  before execution.
+- Hooks: configured lifecycle commands with filtered environment, timeout and
+  `warn`/`block`/`ignore` failure policy. They cannot bypass approvals.
+- File journal: every file-tool mutation records before/after hashes and
+  bounded before-content; `tv undo`/desktop changes restore the newest run and
+  refuse files changed after it. Shell and Git mutations are not journaled.
+- LSP: file diagnostics, workspace pull diagnostics, rename/code-action retrieval,
+  formatting apply and opt-in format-on-write.
+- Subagents: real runtimes per role; read-only roles share the workspace, write
+  roles run in detached Git worktrees and return a patch. Bounded and
+  non-recursive.
 - Approvals: ask/allow/deny; plan/review/research modes are read-only.
 - Verification: trusted configured commands, output capture, one repair round.
 - Event recording: redacted events to SQLite, local JSONL and optionally Replay.
@@ -103,53 +130,75 @@ return their own defaults.
 
 SQLite with WAL, foreign keys and FTS5:
 
-- `memories` + `memory_fts` + optional `memory_embeddings`
-- `runs`
+- `memories` + `memory_fts` + optional `memory_embeddings` + IVF centroids
+- `runs`, `run_metrics` (tokens/cost/iterations/tool calls per run)
 - `run_events`
-- `sessions`
+- `sessions` + `session_fts` for search
+- `plans`, `plan_tasks`
+- `checkpoints` (bounded to the latest 50 per session)
+- `file_changes` (before/after hashes and bounded before-content for undo)
 
-Every run is persisted; session messages are stored redacted for resume.
-Retention is not yet configurable; this is a roadmap item.
+Schema version is tracked with `PRAGMA user_version` (currently 2). An existing
+database is copied to `<db>.bak-vN` before a version upgrade. Interrupted
+non-terminal sessions are marked `interrupted` by the CLI/server startup path
+after a stale window, so a crashed run is never shown as completed. Session
+messages and plans are stored redacted.
 
 ### `tv-server`
 
 Loopback Axum API. It builds a runtime per request, so it shares exactly the
 same behavior as the CLI. Writes are denied unless `--allow-writes` is explicit.
-Optional token auth is read from the configured environment variable.
+A bearer token is mandatory (env var, existing `server.token`, or generated);
+CORS is origin-filtered; a process-wide rate limit protects the loopback API.
+Endpoints cover runs/stream, sessions and search, plans, checkpoints, metrics,
+tools and delegated subagents.
+
+### `desktop/`
+
+Tauri 2 + React + TypeScript client over `tv-server`. It owns no agent logic,
+has no filesystem/shell capability and uses only the loopback HTTP contract.
+Screens include approvals, replay, changes/undo and catalog. Verified live
+against a mock model; NSIS installer built and updater-signed with a local key.
 
 ### `tv-cli`
 
 Clap command surface, interactive approval, streaming output, TUI, setup,
 offline eval and diagnostics. The TUI runs the same `AgentRuntime` as `tv run`
 and `tv chat`: streaming assistant deltas, tool calls, explicit approval modals,
-session continuation and `/help`, `/status`, `/models`, `/clear`, `/new` and
-`/quit`. The suite launcher proxies a small `/agent` console to the local API; it
-does not own agent logic.
+session continuation, plan/tasks/context views, sidebar and inspector on wide
+terminals. The suite launcher proxies a small `/agent` console to the local API;
+it does not own agent logic.
 
 ## Run state machine
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Initializing
-  Initializing --> SelectingModel
-  SelectingModel --> RetrievingContext
-  RetrievingContext --> Executing
+  [*] --> Idle
+  Idle --> Understanding
+  Understanding --> Planning: complex work / plan mode
+  Understanding --> Executing: direct work
+  Planning --> Executing: plan persisted
   Executing --> WaitingForTools: tool calls
   WaitingForTools --> Executing: results appended
-  Executing --> Validating: final answer
-  Validating --> Executing: verification failed, repair round
-  Validating --> Completed
-  Executing --> Escalating: provider failure
-  Escalating --> Executing
-  Executing --> Failed
-  Executing --> BudgetExceeded
+  Executing --> Delegating: subagent tool
+  Delegating --> Executing: patch/report returned
+  Executing --> Verifying: final answer
+  Verifying --> Recovering: verification failed
+  Recovering --> Executing: repair round
+  Verifying --> Completed
+  Verifying --> Failed: verification exhausted / plan incomplete
+  Executing --> Recovering: provider failure fallback
+  Recovering --> Executing
+  Executing --> Cancelled: user cancel
+  Executing --> Failed: budget / unrecoverable provider error
   Completed --> [*]
   Failed --> [*]
-  BudgetExceeded --> [*]
+  Cancelled --> [*]
 ```
 
-The implementation uses an explicit bounded loop with persisted status rather
-than an unconstrained `while true`; there is no hidden autonomous daemon.
+Transitions are checked by `AgentState::can_transition`; a rejected transition
+is logged and never persisted as if it happened. Terminal states have no
+outgoing transitions. The loop remains explicit and bounded.
 
 ## Context and token budget
 

@@ -84,6 +84,31 @@ a process because the model must request a tool and the runtime validates it.
   reduce, but do not eliminate, that risk.
 - The local API is not a multi-user service. Do not expose it to a network.
 
+## Network isolation
+
+The process sandbox does not isolate the network. Set
+`security.require_network_isolation = true` to make command execution fail
+closed unless the active backend can enforce isolation:
+
+- Linux bubblewrap: `--unshare-all` without `--share-net`.
+- Docker: `--network none` unless `security.allow_network = true`.
+- Strict mode: bubblewrap on Linux; Windows Sandbox API/AppContainer on Windows;
+  Docker Desktop (Linux containers) on Windows/macOS when available, otherwise
+  an explicit error.
+- `sandbox = "app-container"` selects the no-admin Windows AppContainer backend
+  explicitly. It grants the workspace read-write, baseline Windows roots
+  read-only and no network capabilities; outside writes and network access are
+  denied. Additional read-only roots are explicit
+  (`security.appcontainer_read_roots`), because grants are recursive and broad
+  roots are slow. Verified by a live `whoami` run, the crate's outside-write
+  denial probe, and the integration test in `crates/tv-cli/tests/appcontainer.rs`.
+  For diagnostics, `tv sandbox-exec --workspace <path> <program> [args...]`
+  runs one command through the configured sandbox.
+
+The API approval broker queues mutating tool actions for UI/operator approval;
+unanswered approvals deny after ten minutes. Hooks and MCP/plugin child processes
+remain trusted local code.
+
 ## Recommended defaults
 
 ```toml

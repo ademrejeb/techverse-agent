@@ -1,0 +1,97 @@
+{
+  "model": "ollama/qwen2.5-coder:7b",
+  "agent_version": "0.2.0",
+  "date": "2026-12-14",
+  "base_commit": "afe688b",
+  "suite": "evals/bench-suite.json",
+  "total": 6,
+  "passed": 6,
+  "success_rate": 1,
+  "total_input_tokens": 32047,
+  "total_output_tokens": 1708,
+  "cases": [
+    {
+      "name": "rust-bug-fix",
+      "passed": true,
+      "status": "completed",
+      "tool_names": [
+        "read_file",
+        "edit_file"
+      ],
+      "usage": {
+        "cost_usd": null,
+        "input_tokens": 6908,
+        "output_tokens": 335
+      }
+    },
+    {
+      "name": "rust-exploration",
+      "passed": true,
+      "status": "completed",
+      "tool_names": [
+        "read_file"
+      ],
+      "usage": {
+        "cost_usd": null,
+        "input_tokens": 2444,
+        "output_tokens": 157
+      }
+    },
+    {
+      "name": "ts-feature-implementation",
+      "passed": true,
+      "status": "completed",
+      "tool_names": [
+        "read_file",
+        "edit_file"
+      ],
+      "usage": {
+        "cost_usd": null,
+        "input_tokens": 8598,
+        "output_tokens": 399
+      }
+    },
+    {
+      "name": "python-edge-case",
+      "passed": true,
+      "status": "completed",
+      "tool_names": [
+        "read_file",
+        "edit_file"
+      ],
+      "usage": {
+        "cost_usd": null,
+        "input_tokens": 6529,
+        "output_tokens": 311
+      }
+    },
+    {
+      "name": "security-review",
+      "passed": true,
+      "status": "completed",
+      "tool_names": [
+        "read_file"
+      ],
+      "usage": {
+        "cost_usd": null,
+        "input_tokens": 2453,
+        "output_tokens": 184
+      }
+    },
+    {
+      "name": "docs-update",
+      "passed": true,
+      "status": "completed",
+      "tool_names": [
+        "read_file",
+        "read_file",
+        "read_file"
+      ],
+      "usage": {
+        "cost_usd": null,
+        "input_tokens": 5115,
+        "output_tokens": 322
+      }
+    }
+  ]
+}

@@ -155,6 +155,8 @@ impl Provider for AnthropicProvider {
             rerank: false,
             model_listing: true,
             prompt_caching: true,
+            reasoning: false,
+            parallel_tool_calls: true,
         }
     }
 

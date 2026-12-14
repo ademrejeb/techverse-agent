@@ -169,6 +169,8 @@ impl Provider for OpenAiProvider {
             rerank: false,
             model_listing: true,
             prompt_caching: true,
+            reasoning: true,
+            parallel_tool_calls: true,
         }
     }
 

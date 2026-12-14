@@ -67,6 +67,8 @@ tv run "task" --session <id>        # continue a persisted session id
 tv run --model ollama/qwen2.5-coder:7b "task"  # pin a configured model
 tv run --stream "task"              # stream model deltas when supported
 tv plan "task"                      # read-only plan mode
+tv run --plan-id <plan-id> "task"   # attach a persisted plan
+tv run --no-plan "task"             # disable automatic planning
 ```
 
 Exit codes: `0` completed, `1` failed/verification failed/budget exceeded,
@@ -76,6 +78,23 @@ Exit codes: `0` completed, `1` failed/verification failed/budget exceeded,
 verification results and status. `--stream` prints deltas to stdout and falls
 back to a normal response when the provider does not implement streaming.
 
+## Durable plans and recovery
+
+```bash
+tv tasks list                 # plans for the current workspace
+tv tasks list --all           # plans for every workspace
+tv tasks show <plan-id>       # tasks, acceptance criteria, evidence notes
+tv tasks checkpoints <session-id>
+tv restore <session-id>       # restore the transcript from the latest checkpoint
+tv resume <session-id>        # continue the last user task
+tv undo                       # preview the newest run's file changes
+tv undo --run <run-id> --yes  # restore/remove the journaled files
+```
+
+`tv undo` covers file-tool writes/edits/patches/moves/deletes with recorded
+before-content. It refuses files whose current hash differs from the run's
+after-hash. Shell and Git mutations are not journaled.
+
 ## Chat
 
 ```bash
@@ -83,6 +102,31 @@ tv chat [--profile engineer] [--workspace PATH] [--session ID] [--yes]
 ```
 
 `/exit`, `/quit`, `/help`.
+
+Chat commands: `/help`, `/status`, `/models`, `/model <key>`, `/plan`, `/build`,
+`/tasks`, `/context`, `/compact`, `/diff`, `/tools`, `/skills`, `/mcp`,
+`/permissions`, `/sessions`, `/resume <id>`, `/export [path]`, `/doctor`,
+`/new`, `/clear`, `/exit`.
+
+## Review, tools and LSP
+
+```bash
+tv diff                       # print the working-tree diff
+tv diff --base main --path src   # compare with main for one path
+tv review                     # review the working-tree diff with the reviewer agent
+tv review --base main         # review main...HEAD
+tv tools                      # registered tools and descriptions
+tv lsp                        # language-server availability for this workspace
+tv hooks                      # configured lifecycle hooks
+tv plugins                    # installed manifests
+tv plugins install ./plugin   # local or --git repository
+tv plugins validate ./plugin/plugin.toml --public-key <key>
+tv plugins remove <name> --yes
+tv export [session-id] --output session.json
+```
+
+`tv review` runs read-only (`permission = read-only`, approval denied) and does
+not accept verification shell commands.
 
 ## Skills
 
@@ -194,6 +238,13 @@ tv config explain
 tv config set context.max_context 16000
 ```
 
+## TUI keys
+
+`Enter` send, `Shift+Enter` newline, `Ctrl+K` palette, `Ctrl+P` sessions,
+`Ctrl+T` tasks, `Ctrl+R` prompt history, `Ctrl+L` clear transcript, `?` help,
+`Esc` cancel a run/clear input, `Ctrl+C` cancel a run (or quit while idle),
+`PgUp/PgDn` scroll.
+
 ## API server
 
 ```bash
@@ -201,7 +252,14 @@ tv serve                 # read-only by default
 tv serve --allow-writes  # explicit writes; set TV_SERVER_TOKEN
 ```
 
-Endpoints are documented in [agent-protocol.md](agent-protocol.md).
+Endpoints: `/health`, `/v1/status`, `/v1/models`, `/v1/agents`, `/v1/runs`,
+`/v1/run`, `/v1/run/stream`, `/v1/metrics`, `/v1/sessions`,
+`/v1/plans`, `/v1/plans/{id}`, `/v1/checkpoints/{session}`, `/v1/tools`,
+`/v1/approvals`, `/v1/approvals/{id}`, `/v1/changes`, `/v1/undo`,
+`/v1/replay`, `/v1/replay/{run_id}`, `/v1/skills`, `/v1/memory`, `/v1/mcp`,
+`/v1/agents/delegate`. All but `/health` require the bearer token. A
+process-wide rate limit applies (240 requests/minute). Streams and payloads are
+documented in [agent-protocol.md](agent-protocol.md).
 
 ## Completions
 

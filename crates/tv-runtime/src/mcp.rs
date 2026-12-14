@@ -276,6 +276,23 @@ impl McpClient {
         })
     }
 
+    pub async fn list_resources(&mut self) -> TvResult<Value> {
+        self.request("resources/list", json!({})).await
+    }
+
+    pub async fn read_resource(&mut self, uri: &str) -> TvResult<Value> {
+        self.request("resources/read", json!({"uri": uri})).await
+    }
+
+    pub async fn list_prompts(&mut self) -> TvResult<Value> {
+        self.request("prompts/list", json!({})).await
+    }
+
+    pub async fn get_prompt(&mut self, name: &str, arguments: Value) -> TvResult<Value> {
+        self.request("prompts/get", json!({"name": name, "arguments": arguments}))
+            .await
+    }
+
     pub async fn test(&mut self) -> TvResult<String> {
         let tools = self.list_tools().await?;
         Ok(format!(
@@ -621,6 +638,10 @@ mod http_tests {
                 Some("initialize") => json!({"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock", "version": "1"}}),
                 Some("tools/list") => json!({"tools": [{"name": "echo", "description": "echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}),
                 Some("tools/call") => json!({"content": [{"type": "text", "text": "pong"}], "isError": false}),
+                Some("resources/list") => json!({"resources": [{"uri": "file:///README.md", "name": "README"}]}),
+                Some("resources/read") => json!({"contents": [{"uri": "file:///README.md", "text": "hello"}]}),
+                Some("prompts/list") => json!({"prompts": [{"name": "review", "description": "review code"}]}),
+                Some("prompts/get") => json!({"description": "review", "messages": [{"role": "user", "content": {"type": "text", "text": "review this"}}]}),
                 _ => json!({}),
             };
             Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))

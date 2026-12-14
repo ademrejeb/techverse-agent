@@ -119,6 +119,8 @@ impl Provider for OllamaProvider {
             rerank: false,
             model_listing: true,
             prompt_caching: false,
+            reasoning: false,
+            parallel_tool_calls: false,
         }
     }
 

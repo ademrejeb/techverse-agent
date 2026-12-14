@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,11 @@ use ratatui::{Frame, Terminal};
 use tokio::sync::{mpsc, oneshot};
 
 use tv_core::config::Config;
-use tv_core::models::{AgentMode, ContextReport, RiskLevel, Role, RunReport, SessionState, Usage};
+use tv_core::models::{
+    AgentMode, ContextReport, Plan, RiskLevel, Role, RunReport, SessionState, Usage,
+};
 use tv_core::{Paths, StreamEvent, TvError, TvResult};
+use tv_memory::MemoryStore;
 use tv_runtime::{AgentRuntime, ApprovalRequest, Approver, RunOptions, RuntimeOptions};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -28,6 +32,15 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const PALETTE_ACTIONS: &[(&str, &str)] = &[
     ("New session", "/new"),
     ("Sessions", "/sessions"),
+    ("Resume last session", "/resume"),
+    ("Plan mode", "/plan"),
+    ("Build mode", "/build"),
+    ("Tasks and plan", "/tasks"),
+    ("Context usage", "/context"),
+    ("Compact session", "/compact"),
+    ("Diff summary", "/diff"),
+    ("Checkpoints", "/checkpoints"),
+    ("Undo file changes", "/undo"),
     ("Models", "/models"),
     ("Tools", "/tools"),
     ("Clear transcript", "/clear"),
@@ -119,10 +132,19 @@ struct ChatApp {
     history_draft: String,
     show_help: bool,
     palette: Option<Palette>,
+    paths: Paths,
+    mode: Option<AgentMode>,
+    sessions: Vec<(String, String, String)>,
+    plan: Option<Plan>,
+    agent_state: String,
+    warnings: Vec<String>,
+    last_tools: Vec<String>,
+    git_branch: String,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl ChatApp {
-    fn new(config: &Config, workspace: PathBuf) -> Self {
+    fn new(config: &Config, paths: Paths, workspace: PathBuf) -> Self {
         let models = config
             .models
             .iter()
@@ -160,7 +182,17 @@ impl ChatApp {
             history_draft: String::new(),
             show_help: false,
             palette: None,
+            paths,
+            mode: None,
+            sessions: Vec::new(),
+            plan: None,
+            agent_state: "idle".into(),
+            warnings: Vec::new(),
+            last_tools: Vec::new(),
+            git_branch: String::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         };
+        app.refresh_workspace_state();
         app.system(
             "TechVerse Agent — interactive engineering session.\n\
              Type a task and press Enter. Use /help, Ctrl+K for the palette, or ? for keys.",
@@ -171,6 +203,7 @@ impl ChatApp {
     fn refresh_runtime(&mut self, runtime: &AgentRuntime) {
         self.models = runtime.models().iter().map(|model| model.key()).collect();
         self.tools = runtime.tool_names();
+        self.refresh_workspace_state();
     }
 
     fn push(&mut self, role: ChatRole, text: impl Into<String>, ok: Option<bool>) {
@@ -224,7 +257,7 @@ impl ChatApp {
         self.pending_task = Some(text);
     }
 
-    fn execute_command(&mut self, runtime: &AgentRuntime, command: &str) {
+    async fn execute_command(&mut self, runtime: &AgentRuntime, command: &str) {
         let mut parts = command.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
@@ -479,7 +512,12 @@ impl ChatApp {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.quit = true;
+            if self.busy {
+                self.cancel = true;
+                self.status = "cancelling".into();
+            } else {
+                self.quit = true;
+            }
             return;
         }
         if self.busy {
@@ -499,6 +537,23 @@ impl ChatApp {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
+                KeyCode::Char('p') => {
+                    self.pending_command = Some("/sessions".into());
+                    return;
+                }
+                KeyCode::Char('t') => {
+                    self.pending_command = Some("/tasks".into());
+                    return;
+                }
+                KeyCode::Char('r') => {
+                    self.history_up();
+                    return;
+                }
+                KeyCode::Char('l') => {
+                    self.messages.clear();
+                    self.system("Transcript cleared. Runtime state is preserved.");
+                    return;
+                }
                 KeyCode::Char('a') => self.cursor = 0,
                 KeyCode::Char('e') => self.cursor = self.input.len(),
                 KeyCode::Char('u') => {
@@ -746,6 +801,17 @@ impl ChatApp {
                 self.provider = report.provider.clone();
                 self.last_usage = report.usage;
                 self.last_context = report.context.clone();
+                self.agent_state = report
+                    .states
+                    .last()
+                    .map(|state| state.label().to_string())
+                    .unwrap_or_else(|| report.status.clone());
+                self.warnings = report.warnings.clone();
+                self.last_tools = report.tool_names.clone();
+                for warning in &report.warnings {
+                    self.system(format!("warning: {warning}"));
+                }
+                self.refresh_workspace_state();
                 if report.status == "completed" {
                     self.status = format!(
                         "completed · {} tool call(s) · {} in / {} out",
@@ -779,6 +845,7 @@ impl ChatApp {
         }
         self.busy = false;
         self.cancel = false;
+        self.cancel_flag.store(false, Ordering::SeqCst);
         self.live_assistant = None;
         self.follow = true;
         self.started_at = None;
@@ -804,7 +871,7 @@ pub async fn run(config: Config, paths: Paths, workspace: PathBuf) -> TvResult<(
     })
     .await?;
 
-    let mut app = ChatApp::new(&config, workspace);
+    let mut app = ChatApp::new(&config, paths.clone(), workspace);
     app.refresh_runtime(&runtime);
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -836,7 +903,7 @@ async fn event_loop(
             return Ok(());
         }
         if let Some(command) = app.pending_command.take() {
-            app.execute_command(runtime, &command);
+            app.execute_command(runtime, &command).await;
             continue;
         }
         if let Some(task) = app.pending_task.take() {
@@ -865,8 +932,9 @@ async fn run_task(
     let mut options = RunOptions::new(task);
     options.model = app.selected_model.clone();
     options.session_id = app.session.clone();
-    options.mode = Some(AgentMode::Autonomous);
+    options.mode = app.mode.or(Some(AgentMode::Autonomous));
     options.max_iterations = Some(16);
+    options.cancel = Some(app.cancel_flag.clone());
     options.stream_sink = Some(stream_tx);
     let mut future = Box::pin(runtime.run(options));
     app.busy = true;
@@ -887,14 +955,9 @@ async fn run_task(
             return Ok(());
         }
         if app.cancel {
-            app.system("Cancelled by user.");
-            app.busy = false;
-            app.live_assistant = None;
+            app.cancel_flag.store(true, Ordering::SeqCst);
+            app.status = "cancelling…".into();
             app.cancel = false;
-            app.started_at = None;
-            app.approval = None;
-            app.approvals.clear();
-            return Ok(());
         }
         while let Ok(envelope) = approvals.try_recv() {
             app.enqueue_approval(envelope);
@@ -930,7 +993,29 @@ fn draw(frame: &mut Frame<'_>, app: &mut ChatApp) {
         .split(area);
 
     draw_header(frame, chunks[0], app);
-    draw_conversation(frame, chunks[1], app);
+    let show_panels = area.width >= 100 && area.height >= 22;
+    if show_panels {
+        let inspector = if area.width >= 132 {
+            32
+        } else if area.width >= 110 {
+            28
+        } else {
+            26
+        };
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(26),
+                Constraint::Min(30),
+                Constraint::Length(inspector),
+            ])
+            .split(chunks[1]);
+        draw_sidebar(frame, body[0], app);
+        draw_conversation(frame, body[1], app);
+        draw_inspector(frame, body[2], app);
+    } else {
+        draw_conversation(frame, chunks[1], app);
+    }
     draw_input(frame, chunks[2], app);
     draw_footer(frame, chunks[3], app);
 
@@ -1134,21 +1219,40 @@ fn draw_input(frame: &mut Frame<'_>, area: Rect, app: &ChatApp) {
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &ChatApp) {
+    let plan = app
+        .plan
+        .as_ref()
+        .map(|plan| plan.completion_report())
+        .unwrap_or_else(|| "no plan".into());
+    let branch = if app.git_branch.is_empty() {
+        "-"
+    } else {
+        app.git_branch.as_str()
+    };
     let footer = Line::from(vec![
-        Span::styled(" Enter", Style::default().fg(Color::Cyan)),
-        Span::raw(" send  "),
-        Span::styled("Shift+Enter", Style::default().fg(Color::Cyan)),
-        Span::raw(" newline  "),
+        Span::styled(
+            format!(" {} ", app.agent_state),
+            Style::default().fg(Color::Black).bg(Color::Cyan),
+        ),
+        Span::styled(" branch ", Style::default().fg(Color::DarkGray)),
+        Span::styled(branch, Style::default().fg(Color::Gray)),
+        Span::styled("  plan ", Style::default().fg(Color::DarkGray)),
+        Span::styled(plan, Style::default().fg(Color::Gray)),
+        Span::styled("  mode ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            app.mode.map(AgentMode::label).unwrap_or("default"),
+            Style::default().fg(Color::Gray),
+        ),
+        Span::styled("   Enter", Style::default().fg(Color::Cyan)),
+        Span::raw(" send "),
         Span::styled("Ctrl+K", Style::default().fg(Color::Cyan)),
-        Span::raw(" palette  "),
+        Span::raw(" palette "),
+        Span::styled("Ctrl+T", Style::default().fg(Color::Cyan)),
+        Span::raw(" tasks "),
         Span::styled("?", Style::default().fg(Color::Cyan)),
-        Span::raw(" help  "),
+        Span::raw(" help "),
         Span::styled("Esc", Style::default().fg(Color::Cyan)),
-        Span::raw(if app.busy { " cancel  " } else { " clear  " }),
-        Span::styled("Ctrl+C", Style::default().fg(Color::Cyan)),
-        Span::raw(" quit  "),
-        Span::styled("PgUp/PgDn", Style::default().fg(Color::Cyan)),
-        Span::raw(" scroll"),
+        Span::raw(if app.busy { " cancel" } else { " clear" }),
     ]);
     frame.render_widget(Paragraph::new(footer), area);
 }
@@ -1356,8 +1460,12 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from("Enter          send task"),
         Line::from("Shift+Enter    newline in prompt"),
         Line::from("Ctrl+K         command palette"),
+        Line::from("Ctrl+P         sessions"),
+        Line::from("Ctrl+T         tasks and plan"),
+        Line::from("Ctrl+R         prompt history"),
+        Line::from("Ctrl+L         clear transcript"),
         Line::from("?              this help"),
-        Line::from("Ctrl+C         quit"),
+        Line::from("Ctrl+C         cancel a run / quit"),
         Line::from("Esc            cancel a running task / clear input"),
         Line::from("PgUp/PgDn      scroll conversation"),
         Line::from("Up/Down        prompt history"),
@@ -1366,6 +1474,13 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from("/status        model, profile, workspace, session"),
         Line::from("/models        list models"),
         Line::from("/model <n|key|auto>  pin a model for the next task"),
+        Line::from("/plan, /build  next task read-only or write mode"),
+        Line::from("/tasks         durable plans and tasks"),
+        Line::from("/context       context allocation of the last run"),
+        Line::from("/compact       summarize the persisted session"),
+        Line::from("/diff          working-tree diff summary"),
+        Line::from("/checkpoints   recovery checkpoints for this session"),
+        Line::from("/undo          preview file undo; /undo confirm applies it"),
         Line::from("/tools         list enabled tools"),
         Line::from("/sessions      recent persisted sessions"),
         Line::from("/resume <id>   load a persisted session"),
@@ -1466,7 +1581,19 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn app() -> ChatApp {
-        let mut app = ChatApp::new(&Config::default(), PathBuf::from("."));
+        let home = PathBuf::from(".");
+        let paths = Paths {
+            home: home.clone(),
+            config: home.join("config.toml"),
+            data: home.clone(),
+            cache: home.clone(),
+            database: std::env::temp_dir().join(format!("tv-tui-test-{}.db", std::process::id())),
+            credentials: home.join("credentials.enc"),
+            skills: home.join("skills"),
+            sessions: home.join("sessions"),
+            recordings: home.join("recordings"),
+        };
+        let mut app = ChatApp::new(&Config::default(), paths, PathBuf::from("."));
         app.user("fix the parser");
         app.assistant("## Plan\n- inspect\n- patch\n\n```rust\nfn main() {}\n```");
         app.tool_result("✓ read_file\nsrc/main.rs", true);
@@ -1474,13 +1601,29 @@ mod tests {
     }
 
     #[test]
-    fn renders_wide_and_narrow_terminal() {
-        for (width, height) in [(100, 30), (48, 12)] {
+    fn renders_supported_terminal_sizes() {
+        for (width, height) in [(120, 40), (100, 30), (80, 24), (48, 12)] {
             let mut app = app();
             let backend = TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         }
+    }
+
+    fn color_hex(color: Color, fallback: &str) -> String {
+        match color {
+            Color::Black => "#0b0d10",
+            Color::Cyan => "#38bdf8",
+            Color::Green => "#34d399",
+            Color::Yellow => "#fbbf24",
+            Color::LightYellow => "#fde68a",
+            Color::Red => "#f87171",
+            Color::Gray => "#c9d3df",
+            Color::DarkGray => "#6b7788",
+            Color::White => "#f8fafc",
+            _ => fallback,
+        }
+        .to_string()
     }
 
     #[test]

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Core window capability only. The UI reaches the local agent API over HTTP; no filesystem or shell permission is granted to the webview.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

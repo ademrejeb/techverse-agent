@@ -76,3 +76,50 @@ A real eval layer should add recorded task fixtures, acceptance criteria,
 trajectory replay, model/tool-call scoring and regression gates. It must run
 against a pinned model/provider configuration and report failures, not just a
 single aggregate score.
+
+## Harness benchmark fixtures
+
+`evals/bench-suite.json` contains six model-dependent cases over isolated
+fixtures in `evals/fixtures/`. Each case names its workspace, profile, expected
+status, required tools and answer/verification evidence.
+
+```bash
+# from the repository root, with a configured model
+tv eval --suite evals/bench-suite.json
+```
+
+Reset the fixtures before a repeat run:
+
+```bash
+git checkout -- evals/fixtures
+```
+
+Measured dimensions: task success, verification pass rate, edit success,
+tool-call accuracy, retry frequency, context consumption, latency, cost and
+false-completion (a `completed` report whose verification failed). A run of
+these fixtures against a specific model is **not** claimed in this tree; the
+suite is the reproducible harness for such a comparison. Harness-only checks
+(`tv eval`) and mutation tests are deterministic and run in CI.
+
+## Recorded run — 2026-12-14
+
+Suite: `evals/bench-suite.json` (6 isolated fixtures).
+Harness: TechVerse Agent 0.2.0, `ollama/qwen2.5-coder:7b`, Windows x86_64.
+Fixture isolation: each case runs in a temporary copy; source fixtures reset with
+`node scripts/reset-bench-fixtures.mjs`.
+
+| Metric | Value |
+|---|---|
+| Cases passed | **6 / 6** |
+| Total input tokens | 32,047 |
+| Total output tokens | 1,708 |
+| Wall time | ~46 s |
+| Retries / fallbacks | 0 model fallbacks |
+| False completion | 0 |
+
+Per-case tool evidence is stored in
+`docs/benchmarks/2026-12-14-qwen2.5-coder-7b.json`. The first runs of the suite
+exposed real harness issues (shared mutable fixtures, no file-content assertion,
+empty final answers after successful verification, and weak-model multi-object
+tool calls); those are fixed in the harness and the benchmark is now
+reproducible.

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
+use globset::Glob;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -13,8 +15,12 @@ use tv_core::{TvError, TvResult};
 use tv_integrations::Integrations;
 use tv_memory::MemoryStore;
 
+use crate::journal::{CapturedFile, FileJournal};
+use crate::lsp::LspManager;
+use crate::patch::{self, LineEdit};
 use crate::sandbox::{self, SandboxPolicy};
 use crate::skills::SkillRegistry;
+use crate::subagents::{SubagentFactory, SubagentRequest};
 
 pub struct ToolContext {
     pub workspace: PathBuf,
@@ -23,6 +29,12 @@ pub struct ToolContext {
     pub memory: MemoryStore,
     pub skills: Arc<SkillRegistry>,
     pub sandbox: SandboxPolicy,
+    pub plan: PlanState,
+    pub lsp: LspManager,
+    pub subagents: Option<Arc<SubagentFactory>>,
+    pub delegations_left: Arc<std::sync::atomic::AtomicU32>,
+    pub journal: Option<FileJournal>,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
 #[async_trait]
@@ -47,18 +59,53 @@ impl ToolRegistry {
             tools: BTreeMap::new(),
         };
         registry.register(Arc::new(ReadFile));
+        registry.register(Arc::new(ReadMultipleFiles));
         registry.register(Arc::new(ListDir));
+        registry.register(Arc::new(GlobFiles));
+        registry.register(Arc::new(FindFiles));
+        registry.register(Arc::new(FileInfo));
         registry.register(Arc::new(SearchText));
         registry.register(Arc::new(WriteFile));
+        registry.register(Arc::new(EditFile));
+        registry.register(Arc::new(EditLines));
+        registry.register(Arc::new(ApplyPatch));
+        registry.register(Arc::new(MoveFile));
+        registry.register(Arc::new(DeleteFile));
         registry.register(Arc::new(RunCommand));
         registry.register(Arc::new(GitStatus));
         registry.register(Arc::new(GitDiff));
+        registry.register(Arc::new(GitLog));
+        registry.register(Arc::new(GitShow));
+        registry.register(Arc::new(GitBranch));
+        registry.register(Arc::new(GitCheckout));
+        registry.register(Arc::new(GitStage));
+        registry.register(Arc::new(GitUnstage));
+        registry.register(Arc::new(GitCommit));
+        registry.register(Arc::new(GitWorktree));
+        registry.register(Arc::new(UpdatePlan));
+        registry.register(Arc::new(TaskUpdate));
+        registry.register(Arc::new(TaskList));
+        registry.register(Arc::new(Remember));
         registry.register(Arc::new(VaultaSearch));
         registry.register(Arc::new(TricsStatus));
         registry.register(Arc::new(TricsSearch));
         registry.register(Arc::new(TricsImpact));
         registry.register(Arc::new(TechverseAnalyze));
         registry.register(Arc::new(ReplayStatus));
+        registry.register(Arc::new(LspDiagnostics));
+        registry.register(Arc::new(LspDefinition));
+        registry.register(Arc::new(LspReferences));
+        registry.register(Arc::new(LspHover));
+        registry.register(Arc::new(LspSymbols));
+        registry.register(Arc::new(LspRename));
+        registry.register(Arc::new(LspCodeActions));
+        registry.register(Arc::new(LspFormat));
+        registry.register(Arc::new(LspWorkspaceDiagnostics));
+        registry.register(Arc::new(DelegateAgent));
+        registry.register(Arc::new(McpListResources));
+        registry.register(Arc::new(McpReadResource));
+        registry.register(Arc::new(McpListPrompts));
+        registry.register(Arc::new(McpGetPrompt));
         registry.register(Arc::new(LoadSkill));
         registry
     }
@@ -95,6 +142,21 @@ fn optional_string(args: &Value, name: &str) -> Option<String> {
     args.get(name).and_then(Value::as_str).map(str::to_string)
 }
 
+fn record_file_change(
+    context: &ToolContext,
+    path: &Path,
+    kind: &str,
+    before: Option<CapturedFile>,
+) -> String {
+    match (context.journal.as_ref(), before) {
+        (Some(journal), Some(before)) => match journal.record(path, kind, &before) {
+            Ok(()) => String::new(),
+            Err(error) => format!("\nwarning: undo journal failed: {error}"),
+        },
+        _ => String::new(),
+    }
+}
+
 fn ok(content: impl Into<String>) -> ToolResult {
     ToolResult {
         ok: true,
@@ -109,13 +171,14 @@ impl Tool for ReadFile {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read_file".into(),
-            description: "Read a UTF-8 text file inside the workspace. Use start_line/end_line for large files.".into(),
+            description: "Read a UTF-8 text file inside the workspace. Use start_line/end_line for large files. Set hash_lines=true to get LINE:HASH anchors for edit_lines. The first line reports the file sha256 for expected_sha256 writes.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "start_line": {"type": "integer", "minimum": 1},
-                    "end_line": {"type": "integer", "minimum": 1}
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "hash_lines": {"type": "boolean"}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -127,6 +190,7 @@ impl Tool for ReadFile {
             .policy
             .ensure_read(Path::new(&string_arg(&args, "path")?))?;
         let bytes = std::fs::read(&path)?;
+        let hash = patch::sha256_hex(&bytes);
         let text = String::from_utf8_lossy(&bytes);
         let start = args
             .get("start_line")
@@ -137,7 +201,13 @@ impl Tool for ReadFile {
             .get("end_line")
             .and_then(Value::as_u64)
             .map(|value| value as usize);
-        let content = if start > 1 || end.is_some() {
+        let hash_lines = args
+            .get("hash_lines")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let body = if hash_lines {
+            patch::hashline_text(&text, start, end)
+        } else if start > 1 || end.is_some() {
             text.lines()
                 .enumerate()
                 .filter(|(index, _)| *index + 1 >= start && end.is_none_or(|end| *index < end))
@@ -147,7 +217,77 @@ impl Tool for ReadFile {
         } else {
             text.to_string()
         };
-        Ok(ok(tv_core::util::truncate_chars(&content, 200_000)))
+        let header = format!(
+            "[sha256:{hash} lines:{} bytes:{}]\n",
+            text.lines().count(),
+            bytes.len()
+        );
+        Ok(ToolResult {
+            ok: true,
+            content: tv_core::util::truncate_chars(&format!("{header}{body}"), 200_000),
+            metadata: json!({"sha256": hash, "path": path}),
+        })
+    }
+}
+
+struct ReadMultipleFiles;
+#[async_trait]
+impl Tool for ReadMultipleFiles {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "read_multiple_files".into(),
+            description: "Read up to 20 workspace text files in one call. Prefer this over many separate reads when gathering context.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{
+                    "paths":{"type":"array","items":{"type":"string"},"maxItems":20},
+                    "max_chars_per_file":{"type":"integer","minimum":500}
+                },
+                "required":["paths"],"additionalProperties":false
+            }),
+        }
+    }
+    async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
+        let paths = args
+            .get("paths")
+            .and_then(Value::as_array)
+            .ok_or_else(|| TvError::Tool("missing array argument `paths`".into()))?;
+        let per_file = args
+            .get("max_chars_per_file")
+            .and_then(Value::as_u64)
+            .unwrap_or(40_000)
+            .clamp(500, 120_000) as usize;
+        let mut sections = Vec::new();
+        let mut total = 0usize;
+        for value in paths.iter().take(20) {
+            let Some(raw) = value.as_str() else {
+                continue;
+            };
+            match context.policy.ensure_read(Path::new(raw)) {
+                Ok(path) => {
+                    let bytes = std::fs::read(&path)?;
+                    if bytes.contains(&0) {
+                        sections.push(format!("## {raw}\n(binary file skipped)"));
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    let remaining = 200_000usize.saturating_sub(total);
+                    let body = tv_core::util::truncate_chars(&text, per_file.min(remaining));
+                    total += body.len();
+                    sections.push(format!(
+                        "## {raw} [sha256:{}]\n{}",
+                        patch::sha256_hex(&bytes),
+                        body
+                    ));
+                    if total >= 200_000 {
+                        sections.push("(total output limit reached)".into());
+                        break;
+                    }
+                }
+                Err(error) => sections.push(format!("## {raw}\n(error: {error})")),
+            }
+        }
+        Ok(ok(sections.join("\n\n")))
     }
 }
 
@@ -179,6 +319,186 @@ impl Tool for ListDir {
         }
         Ok(ok(serde_json::to_string_pretty(&entries)?))
     }
+}
+
+struct GlobFiles;
+#[async_trait]
+impl Tool for GlobFiles {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "glob".into(),
+            description: "List workspace files matching a glob such as `crates/**/*.rs` or `src/*.ts`. Respects .gitignore and skips build outputs.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"pattern":{"type":"string"},"path":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":5000}},
+                "required":["pattern"],"additionalProperties":false
+            }),
+        }
+    }
+    async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
+        let pattern = string_arg(&args, "pattern")?;
+        let glob = Glob::new(&pattern)
+            .map_err(|error| TvError::Tool(format!("invalid glob `{pattern}`: {error}")))?;
+        let matcher = glob.compile_matcher();
+        let root = match optional_string(&args, "path") {
+            Some(path) => context.policy.ensure_read(Path::new(&path))?,
+            None => context.workspace.clone(),
+        };
+        let max = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(500)
+            .clamp(1, 5000) as usize;
+        let mut matches = Vec::new();
+        let walker = ignore_walker(&root);
+        for entry in walker {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let relative = entry
+                .path()
+                .strip_prefix(&root)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            if matcher.is_match(&relative) || matcher.is_match(entry.path()) {
+                matches.push(relative);
+                if matches.len() >= max {
+                    break;
+                }
+            }
+        }
+        matches.sort();
+        Ok(ok(if matches.is_empty() {
+            "no matching files".into()
+        } else {
+            matches.join("\n")
+        }))
+    }
+}
+
+struct FindFiles;
+#[async_trait]
+impl Tool for FindFiles {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "find_files".into(),
+            description: "Find files by substring or glob in the file name (for example `auth` or `*.test.ts`).".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"query":{"type":"string"},"path":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":2000}},
+                "required":["query"],"additionalProperties":false
+            }),
+        }
+    }
+    async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
+        let query = string_arg(&args, "query")?;
+        let root = match optional_string(&args, "path") {
+            Some(path) => context.policy.ensure_read(Path::new(&path))?,
+            None => context.workspace.clone(),
+        };
+        let max = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 2000) as usize;
+        let glob = if query.contains('*') || query.contains('?') {
+            Some(
+                Glob::new(&query)
+                    .map_err(|error| TvError::Tool(format!("invalid glob: {error}")))?
+                    .compile_matcher(),
+            )
+        } else {
+            None
+        };
+        let needle = query.to_ascii_lowercase();
+        let mut matches = Vec::new();
+        for entry in ignore_walker(&root) {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let hit = glob
+                .as_ref()
+                .map(|matcher| matcher.is_match(entry.path()) || matcher.is_match(&name))
+                .unwrap_or_else(|| name.contains(&needle));
+            if hit {
+                matches.push(
+                    entry
+                        .path()
+                        .strip_prefix(&root)
+                        .unwrap_or(entry.path())
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+                if matches.len() >= max {
+                    break;
+                }
+            }
+        }
+        matches.sort();
+        Ok(ok(if matches.is_empty() {
+            "no files found".into()
+        } else {
+            matches.join("\n")
+        }))
+    }
+}
+
+struct FileInfo;
+#[async_trait]
+impl Tool for FileInfo {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "file_info".into(),
+            description: "Report size, line count, modified time and sha256 for a workspace file or directory.".into(),
+            parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}),
+        }
+    }
+    async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
+        let path = context
+            .policy
+            .ensure_read(Path::new(&string_arg(&args, "path")?))?;
+        let metadata = std::fs::metadata(&path)?;
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let mut value = json!({
+            "path": path,
+            "is_dir": metadata.is_dir(),
+            "size": metadata.len(),
+            "modified_unix": modified,
+        });
+        if metadata.is_file() {
+            let bytes = std::fs::read(&path)?;
+            value["sha256"] = json!(patch::sha256_hex(&bytes));
+            value["lines"] = json!(String::from_utf8_lossy(&bytes).lines().count());
+            value["binary"] = json!(bytes.contains(&0));
+        }
+        Ok(ToolResult {
+            ok: true,
+            content: serde_json::to_string_pretty(&value)?,
+            metadata: value,
+        })
+    }
+}
+
+fn ignore_walker(root: &Path) -> ignore::Walk {
+    WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .filter_entry(|entry| {
+            !matches!(
+                entry.file_name().to_string_lossy().as_ref(),
+                "target" | "node_modules" | ".git" | ".next" | "dist" | "build" | ".tv"
+            )
+        })
+        .build()
 }
 
 struct SearchText;
@@ -618,11 +938,12 @@ mod tests {
 
     fn context(temp: &tempfile::TempDir) -> ToolContext {
         let policy = WorkspacePolicy::new(temp.path(), PermissionLevel::WorkspaceWrite);
+        let memory = MemoryStore::in_memory().unwrap();
         ToolContext {
             workspace: temp.path().to_path_buf(),
             policy,
             integrations: Integrations::from_config(&Config::default().integrations),
-            memory: MemoryStore::in_memory().unwrap(),
+            memory: memory.clone(),
             skills: Arc::new(SkillRegistry::default()),
             sandbox: SandboxPolicy::from(&Config::default().security),
         }

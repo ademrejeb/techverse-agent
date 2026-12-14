@@ -91,8 +91,43 @@ flag, reliability, latency and estimated cost. `CheapestCapable` does not mean
 "free if the model cannot do the task": capability filters run first.
 
 Escalation only moves to a model with higher quality; it never silently
-downgrades. Provider failures are retried, then escalated while the configured
-retry budget allows.
+downgrades. Provider failures are retried (classified as retryable or fatal),
+then a different configured model is tried, then escalation applies while the
+retry budget allows. Every fallback is written to the report warnings and the
+`model_selected` event.
+
+### Roles
+
+Assign concrete models to logical roles. Roles work alongside profiles and
+task-kind routing; an explicit role pin wins, then a profile model, then normal
+scoring.
+
+```toml
+[roles]
+default    = "ollama/qwen2.5-coder:7b"
+planner    = "anthropic/claude-sonnet-4"
+coder      = "ollama/qwen2.5-coder:7b"
+reviewer   = "anthropic/claude-sonnet-4"
+fast       = "ollama/qwen2.5-coder:1.7b"
+explorer   = "ollama/qwen2.5-coder:7b"
+debugger   = "anthropic/claude-sonnet-4"
+summarizer = "ollama/qwen2.5-coder:7b"
+commit     = "ollama/qwen2.5-coder:1.7b"
+vision     = "openai/gpt-4.1-mini"
+embedding  = "ollama/nomic-embed-text"
+```
+
+`tv doctor` validates that every role points at a declared model. `planner`
+and `reviewer` still fall back to `routing.planner_model` and
+`routing.reviewer_model` when `[roles]` does not set them.
+
+### Weak local models
+
+When a local model declares a small context (≤16k) or a small-size id, the
+runtime uses a compact instruction set, an essential tool subset, a lower output
+cap and a 6k tool-result cap. This is deterministic harness compensation, not a
+claim that the model is equivalent to a frontier model. Incomplete plans and
+failed verification remain visible.
 
 ## Profiles
 

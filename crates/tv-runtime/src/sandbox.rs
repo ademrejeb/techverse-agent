@@ -27,7 +27,9 @@ pub struct SandboxPolicy {
     pub cpu_seconds: u64,
     pub max_processes: u32,
     pub allow_network: bool,
+    pub require_network_isolation: bool,
     pub docker_image: Option<String>,
+    pub appcontainer_read_roots: Vec<std::path::PathBuf>,
 }
 
 impl From<&SecurityConfig> for SandboxPolicy {
@@ -38,7 +40,9 @@ impl From<&SecurityConfig> for SandboxPolicy {
             cpu_seconds: config.sandbox_cpu_seconds,
             max_processes: config.sandbox_max_processes,
             allow_network: config.allow_network,
+            require_network_isolation: config.require_network_isolation,
             docker_image: config.sandbox_docker_image.clone(),
+            appcontainer_read_roots: config.appcontainer_read_roots.clone(),
         }
     }
 }
@@ -64,6 +68,9 @@ pub async fn run(
         Backend::Off => run_command(program, args, cwd, timeout_seconds, None, false).await,
         Backend::Bwrap => run_bwrap(program, args, cwd, timeout_seconds, policy).await,
         Backend::Docker => run_docker(program, args, cwd, timeout_seconds, policy).await,
+        Backend::AppContainer => {
+            run_appcontainer(program, args, cwd, timeout_seconds, policy).await
+        }
         Backend::Process => {
             run_command(program, args, cwd, timeout_seconds, Some(policy), true).await
         }
@@ -77,6 +84,7 @@ enum Backend {
     Process,
     Bwrap,
     Docker,
+    AppContainer,
 }
 
 fn choose_backend(mode: &SandboxMode) -> TvResult<Backend> {
@@ -84,6 +92,18 @@ fn choose_backend(mode: &SandboxMode) -> TvResult<Backend> {
         SandboxMode::Off => Ok(Backend::Off),
         SandboxMode::Process => Ok(Backend::Process),
         SandboxMode::Docker => Ok(Backend::Docker),
+        SandboxMode::AppContainer => {
+            #[cfg(windows)]
+            {
+                Ok(Backend::AppContainer)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(TvError::Policy(
+                    "the AppContainer sandbox backend is Windows-only".into(),
+                ))
+            }
+        }
         SandboxMode::Auto => {
             #[cfg(target_os = "linux")]
             {
@@ -106,11 +126,50 @@ fn choose_backend(mode: &SandboxMode) -> TvResult<Backend> {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                Err(TvError::Policy(
-                    "strict sandbox is currently implemented only on Linux via bubblewrap; use `sandbox = \"process\"`".into(),
-                ))
+                #[cfg(windows)]
+                if !sandboxrs_windows::Sandbox::available_backends().is_empty() {
+                    return Ok(Backend::AppContainer);
+                }
+                let docker_ready = std::process::Command::new("docker")
+                    .args(["info", "--format", "{{.OSType}}"])
+                    .output()
+                    .map(|output| {
+                        output.status.success()
+                            && String::from_utf8_lossy(&output.stdout).trim() == "linux"
+                    })
+                    .unwrap_or(false);
+                if docker_ready {
+                    Ok(Backend::Docker)
+                } else {
+                    Err(TvError::Policy(
+                        "strict sandbox is not available: on this platform it requires Docker Desktop in Linux-container mode (or bubblewrap on Linux); use `sandbox = \"process\"` only if you accept reduced isolation".into(),
+                    ))
+                }
             }
         }
+    }
+}
+
+/// Probe platform isolation backends for `tv doctor`. The AppContainer probe
+/// performs a real launch and denial check inside the library.
+pub fn backend_availability() -> Vec<(String, bool, String)> {
+    #[cfg(windows)]
+    {
+        sandboxrs_windows::Sandbox::probe()
+            .entries
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.backend.as_str().to_string(),
+                    entry.usable,
+                    entry.detail,
+                )
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -479,7 +538,9 @@ mod tests {
             cpu_seconds: 30,
             max_processes: 16,
             allow_network: false,
+            require_network_isolation: false,
             docker_image: None,
+            appcontainer_read_roots: Vec::new(),
         };
         #[cfg(windows)]
         let (program, args) = ("cmd", vec!["/C".to_string(), "echo sandboxed".to_string()]);
@@ -491,6 +552,76 @@ mod tests {
         assert!(output.backend.contains("process"));
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn appcontainer_backend_runs_and_blocks_outside_writes() {
+        if sandboxrs_windows::Sandbox::available_backends().is_empty() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("escape.txt");
+        let policy = SandboxPolicy {
+            mode: SandboxMode::AppContainer,
+            memory_mb: 512,
+            cpu_seconds: 30,
+            max_processes: 16,
+            allow_network: false,
+            require_network_isolation: true,
+            docker_image: None,
+            appcontainer_read_roots: Vec::new(),
+        };
+        let output = run(
+            "cmd",
+            &["/C".into(), "echo appcontainer".into()],
+            temp.path(),
+            30,
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert!(output.success, "stderr: {}", output.stderr);
+        assert!(output.stdout.contains("appcontainer"));
+        assert!(output.backend.contains("appcontainer"));
+        let escaped = run(
+            "cmd",
+            &[
+                "/C".into(),
+                format!("echo escape > {}", outside_file.display()),
+            ],
+            temp.path(),
+            30,
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert!(!escaped.success, "outside write unexpectedly succeeded");
+        assert!(!outside_file.exists());
+    }
+
+    #[tokio::test]
+    async fn required_network_isolation_fails_closed_on_process_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy {
+            mode: SandboxMode::Process,
+            memory_mb: 1024,
+            cpu_seconds: 30,
+            max_processes: 16,
+            allow_network: false,
+            require_network_isolation: true,
+            docker_image: None,
+            appcontainer_read_roots: Vec::new(),
+        };
+        #[cfg(windows)]
+        let (program, args) = ("cmd", vec!["/C".to_string(), "echo nope".to_string()]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", vec!["-c".to_string(), "echo nope".to_string()]);
+        let error = run(program, &args, temp.path(), 10, &policy)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("network isolation is required"));
+    }
+
     #[test]
     fn docker_mode_requires_an_image_at_runtime() {
         let policy = SandboxPolicy {
@@ -499,7 +630,9 @@ mod tests {
             cpu_seconds: 30,
             max_processes: 16,
             allow_network: false,
+            require_network_isolation: false,
             docker_image: None,
+            appcontainer_read_roots: Vec::new(),
         };
         assert_eq!(choose_backend(&policy.mode).unwrap(), Backend::Docker);
         assert!(matches!(
@@ -526,7 +659,9 @@ mod tests {
             cpu_seconds: 30,
             max_processes: 16,
             allow_network: false,
+            require_network_isolation: false,
             docker_image: Some("alpine:latest".into()),
+            appcontainer_read_roots: Vec::new(),
         };
         let temp = tempfile::tempdir().unwrap();
         let output = run("echo", &["docker-sandbox".into()], temp.path(), 30, &policy)
@@ -545,13 +680,27 @@ mod tests {
             cpu_seconds: 30,
             max_processes: 16,
             allow_network: false,
+            require_network_isolation: false,
             docker_image: None,
+            appcontainer_read_roots: Vec::new(),
         };
         let backend = choose_backend(&policy.mode);
         if cfg!(target_os = "linux") && which::which("bwrap").is_ok() {
             assert_eq!(backend.unwrap(), Backend::Bwrap);
         } else {
-            assert!(backend.is_err());
+            let docker_ready = std::process::Command::new("docker")
+                .args(["info", "--format", "{{.OSType}}"])
+                .output()
+                .map(|output| {
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).trim() == "linux"
+                })
+                .unwrap_or(false);
+            if docker_ready {
+                assert_eq!(backend.unwrap(), Backend::Docker);
+            } else {
+                assert!(backend.is_err());
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 tokio-stream.workspace = true
@@ -16,6 +17,7 @@ tv-runtime = { path = "../tv-runtime" }
 tv-providers = { path = "../tv-providers" }
 tv-memory = { path = "../tv-memory" }
 tv-integrations = { path = "../tv-integrations" }
+async-trait.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -38,27 +38,69 @@ pub enum Command {
     /// Show the current local intelligence status.
     Status,
     /// Manage model providers.
+    #[command(alias = "providers")]
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
     },
     /// Manage the model registry.
+    #[command(alias = "models")]
     Model {
         #[command(subcommand)]
         command: ModelCommand,
     },
     /// Inspect agent profiles.
+    #[command(alias = "agents")]
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
     },
     /// Run an engineering task autonomously.
     Run(RunArgs),
+    /// Inspect durable plans and task checkpoints.
+    Tasks {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+    /// List the tools registered in this build.
+    Tools,
+    /// Review the current Git diff with the reviewer agent.
+    Review(ReviewArgs),
+    /// Print the working-tree diff (or a base comparison).
+    Diff(DiffArgs),
+    /// Undo workspace file changes recorded by a previous run.
+    Undo(UndoArgs),
+    /// Resume the last user task in a persisted session.
+    Resume(ResumeArgs),
+    /// Export a session or the current status as JSON.
+    Export {
+        /// Session id. Omit to export recent sessions.
+        session: Option<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Show configured lifecycle hooks.
+    Hooks,
+    /// Show language-server availability for this workspace.
+    Lsp,
+    /// List, install or remove filesystem plugin manifests (MCP transports).
+    Plugins {
+        #[command(subcommand)]
+        command: Option<PluginCommand>,
+    },
+    /// Restore a session transcript from its latest checkpoint.
+    Restore {
+        session: String,
+        /// Use this checkpoint id instead of the latest one.
+        #[arg(long)]
+        checkpoint: Option<String>,
+    },
     /// Produce a read-only implementation plan.
     Plan(RunArgs),
     /// Interactive multi-turn session.
     Chat(ChatArgs),
     /// Manage portable SKILL.md skills.
+    #[command(alias = "skills")]
     Skill {
         #[command(subcommand)]
         command: SkillCommand,
@@ -111,6 +153,19 @@ pub enum Command {
     },
     /// Open the terminal dashboard.
     Tui,
+    /// Run one command through the configured sandbox (diagnostics).
+    #[command(hide = true)]
+    SandboxExec {
+        /// Executable to run.
+        program: String,
+        /// Arguments passed verbatim.
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate shell completions.
     Completions { shell: Shell },
 }
@@ -149,6 +204,63 @@ pub struct RunArgs {
     /// request when the provider does not support it.
     #[arg(long)]
     pub stream: bool,
+    /// Attach a persisted plan by id.
+    #[arg(long)]
+    pub plan_id: Option<String>,
+    /// Disable automatic planning for this run.
+    #[arg(long)]
+    pub no_plan: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct ReviewArgs {
+    /// Diff against this revision (for example `main`). Omit to review the working tree.
+    #[arg(long)]
+    pub base: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub max_steps: Option<u32>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct UndoArgs {
+    /// Run id. Omit to use the newest run with recorded file changes.
+    #[arg(long)]
+    pub run: Option<String>,
+    /// List the files that would be restored without changing them.
+    #[arg(long)]
+    pub list: bool,
+    /// Apply the undo. Without it, the command only prints a preview.
+    #[arg(long)]
+    pub yes: bool,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct DiffArgs {
+    /// Compare against this revision (for example `main`).
+    #[arg(long)]
+    pub base: Option<String>,
+    /// Limit the diff to one path.
+    #[arg(long)]
+    pub path: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct ResumeArgs {
+    pub session: String,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub yes: bool,
+    #[arg(long)]
+    pub max_steps: Option<u32>,
 }
 
 #[derive(Debug, Args, Clone)]

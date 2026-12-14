@@ -252,3 +252,17 @@ need quotes: `tv config set default_profile '"reviewer"'`.
 - Embedding provider/model must be set together; the provider must exist.
 - Sandbox memory/CPU/process limits must be positive.
 - MCP stdio servers need a command; HTTP servers need a URL.
+
+## Windows AppContainer
+
+```toml
+[security]
+sandbox = "app-container"
+require_network_isolation = true
+# Grants are recursive; add only the toolchain roots a command needs.
+appcontainer_read_roots = ["C:\\Users\\me\\.cargo\\bin"]
+```
+
+The AppContainer backend provides a workspace read-write boundary, no network
+capabilities, and denial of writes outside granted roots. It requires a Windows
+build with AppContainer support and fails closed otherwise.

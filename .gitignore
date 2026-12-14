@@ -13,3 +13,15 @@ data/
 .vscode-test/
 node_modules/
 *.vsix
+
+desktop/dist/
+desktop/src-tauri/target/
+.tmp-tvhome/
+
+desktop/tsconfig.tsbuildinfo
+desktop/src-tauri/gen/
+.tmp-e2e/
+*.db.bak-v*
+.certs/
+.bench-home/
+.bench-gemma/

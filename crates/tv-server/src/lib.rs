@@ -1,12 +1,14 @@
 //! Local HTTP API for the VS Code extension and other thin clients. The Rust
 //! runtime owns all business logic; this crate only adapts HTTP to it.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::{
-    extract::State,
+    extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{
@@ -28,7 +30,10 @@ use tv_core::StreamEvent;
 use tv_core::{Paths, TvError, TvResult};
 use tv_integrations::Integrations;
 use tv_memory::MemoryStore;
-use tv_runtime::{AgentRuntime, Approver, AutoApprover, RunOptions, RuntimeOptions};
+use tv_runtime::{
+    AgentRuntime, ApprovalRequest, Approver, AutoApprover, RunOptions, RuntimeOptions,
+    SkillRegistry, SubagentFactory, SubagentRequest, ToolRegistry,
+};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -37,6 +42,89 @@ pub struct ServerState {
     pub approver: Arc<dyn Approver>,
     pub token: Option<String>,
     pub allow_writes: bool,
+    pub approvals: ApprovalBroker,
+}
+
+#[derive(Clone, Default)]
+pub struct ApprovalBroker {
+    pending: Arc<tokio::sync::Mutex<BTreeMap<String, PendingApproval>>>,
+}
+
+struct PendingApproval {
+    request: ApprovalRequest,
+    reply: tokio::sync::oneshot::Sender<bool>,
+    created_at: Instant,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApprovalView {
+    pub id: String,
+    pub request: ApprovalRequest,
+    pub age_seconds: u64,
+}
+
+impl ApprovalBroker {
+    pub async fn request(&self, request: ApprovalRequest, timeout: Duration) -> bool {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (reply, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self.pending.lock().await;
+            pending.insert(
+                id.clone(),
+                PendingApproval {
+                    request,
+                    reply,
+                    created_at: Instant::now(),
+                },
+            );
+        }
+        let decided = tokio::time::timeout(timeout, wait)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        self.pending.lock().await.remove(&id);
+        decided
+    }
+
+    pub async fn list(&self) -> Vec<ApprovalView> {
+        self.pending
+            .lock()
+            .await
+            .iter()
+            .map(|(id, pending)| ApprovalView {
+                id: id.clone(),
+                request: pending.request.clone(),
+                age_seconds: pending.created_at.elapsed().as_secs(),
+            })
+            .collect()
+    }
+
+    pub async fn resolve(&self, id: &str, approved: bool) -> bool {
+        let pending = self.pending.lock().await.remove(id);
+        match pending {
+            Some(pending) => pending.reply.send(approved).is_ok(),
+            None => false,
+        }
+    }
+}
+
+pub struct ApiApprover {
+    broker: ApprovalBroker,
+    timeout: Duration,
+}
+
+impl ApiApprover {
+    pub fn new(broker: ApprovalBroker, timeout: Duration) -> Self {
+        Self { broker, timeout }
+    }
+}
+
+#[async_trait::async_trait]
+impl Approver for ApiApprover {
+    async fn approve(&self, request: &ApprovalRequest) -> TvResult<bool> {
+        Ok(self.broker.request(request.clone(), self.timeout).await)
+    }
 }
 
 pub async fn serve(
@@ -71,12 +159,16 @@ pub async fn serve(
             println!("generated local API token at {}", token_path.display());
             Some(generated)
         });
+    if let Ok(store) = MemoryStore::open(&paths.database) {
+        let _ = store.recover_interrupted_sessions(300);
+    }
     let state = ServerState {
         config: config.clone(),
         paths: paths.clone(),
         approver,
         token,
         allow_writes,
+        approvals: ApprovalBroker::default(),
     };
     let app = router(state);
     let address = format!("{}:{}", config.server.bind, config.server.port);
@@ -97,11 +189,72 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/agents", get(agents))
         .route("/v1/runs", get(runs))
+        .route("/v1/metrics", get(metrics))
+        .route("/v1/sessions", get(sessions))
+        .route("/v1/sessions/{id}", get(session))
+        .route("/v1/diff", get(diff))
+        .route("/v1/plans", get(plans))
+        .route("/v1/plans/{id}", get(plan))
+        .route("/v1/checkpoints/{session}", get(checkpoints))
+        .route("/v1/tools", get(tools))
+        .route("/v1/approvals", get(approvals))
+        .route("/v1/approvals/{id}", post(resolve_approval))
+        .route("/v1/changes", get(changes))
+        .route("/v1/undo", post(undo))
+        .route("/v1/replay", get(replay_recordings))
+        .route("/v1/replay/{run_id}", get(replay_events))
+        .route("/v1/skills", get(skills))
+        .route("/v1/memory", get(memory))
+        .route("/v1/mcp", get(mcp_servers))
+        .route("/v1/agents/delegate", post(delegate))
         .route("/v1/run", post(run))
         .route("/v1/run/stream", post(run_stream))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(middleware::from_fn(rate_limit))
         .layer(cors_layer())
         .with_state(state)
+}
+
+struct RateWindow {
+    started: std::time::Instant,
+    count: u32,
+}
+
+static RATE: std::sync::OnceLock<std::sync::Mutex<RateWindow>> = std::sync::OnceLock::new();
+
+/// Process-wide loopback rate limit. The API is single-user by default; this
+/// stops an accidental runaway client from flooding the runtime.
+const RATE_LIMIT_PER_MINUTE: u32 = 240;
+
+fn allow_request() -> bool {
+    let limiter = RATE.get_or_init(|| {
+        std::sync::Mutex::new(RateWindow {
+            started: std::time::Instant::now(),
+            count: 0,
+        })
+    });
+    let mut window = match limiter.lock() {
+        Ok(window) => window,
+        Err(_) => return false,
+    };
+    if window.started.elapsed() >= std::time::Duration::from_secs(60) {
+        window.started = std::time::Instant::now();
+        window.count = 0;
+    }
+    window.count = window.count.saturating_add(1);
+    window.count <= RATE_LIMIT_PER_MINUTE
+}
+
+async fn rate_limit(request: axum::extract::Request, next: Next) -> Response {
+    if request.uri().path() == "/health" || allow_request() {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"rate limit exceeded; retry after 60 seconds"})),
+        )
+            .into_response()
+    }
 }
 
 async fn auth(
@@ -203,6 +356,7 @@ async fn status(State(state): State<ServerState>) -> Json<serde_json::Value> {
         "integrations": integrations.statuses(),
         "memory": memory.as_ref().and_then(|store| store.count_memories().ok()),
         "runs": memory.as_ref().and_then(|store| store.list_runs(5).ok()).map(|runs| runs.len()),
+        "pending_approvals": state.approvals.list().await.len(),
     }))
 }
 
@@ -238,6 +392,10 @@ pub struct RunRequest {
     pub verification_commands: Vec<String>,
     #[serde(default)]
     pub max_iterations: Option<u32>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub auto_plan: Option<bool>,
 }
 
 async fn run(State(state): State<ServerState>, Json(body): Json<RunRequest>) -> Response {
@@ -309,7 +467,10 @@ async fn execute_run_with_sink(
         config.execution.verification_commands.clear();
     }
     let approver: Arc<dyn Approver> = if state.allow_writes {
-        state.approver.clone()
+        Arc::new(ApiApprover::new(
+            state.approvals.clone(),
+            Duration::from_secs(600),
+        ))
     } else {
         Arc::new(AutoApprover { allow: false })
     };
@@ -333,6 +494,8 @@ async fn execute_run_with_sink(
         Vec::new()
     };
     options.max_iterations = body.max_iterations;
+    options.plan_id = body.plan_id;
+    options.auto_plan = body.auto_plan;
     options.stream_sink = stream_sink;
     runtime.run(options).await
 }
@@ -369,6 +532,16 @@ pub fn api_info() -> ApiInfo {
             "/v1/agents",
             "/v1/runs",
             "/v1/run",
+            "/v1/run/stream",
+            "/v1/metrics",
+            "/v1/sessions",
+            "/v1/sessions/{id}",
+            "/v1/plans",
+            "/v1/plans/{id}",
+            "/v1/checkpoints/{session}",
+            "/v1/tools",
+            "/v1/diff",
+            "/v1/agents/delegate",
         ],
     }
 }
@@ -381,6 +554,72 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn approval_broker_wakes_the_blocked_run() {
+        let broker = ApprovalBroker::default();
+        let waiter = broker.clone();
+        let task = tokio::spawn(async move {
+            waiter
+                .request(
+                    ApprovalRequest {
+                        tool: "run_command".into(),
+                        summary: "cargo test".into(),
+                        risk: tv_core::models::RiskLevel::Normal,
+                        command: Some("cargo test".into()),
+                        path: None,
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+        let id = loop {
+            if let Some(item) = broker.list().await.first() {
+                break item.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(broker.list().await.len(), 1);
+        assert!(broker.resolve(&id, true).await);
+        assert!(task.await.unwrap());
+        assert!(broker.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn approvals_endpoint_is_authenticated() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = ServerState {
+            config: Config::default(),
+            paths: Paths::for_home(temp.path()),
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: Some("secret".into()),
+            allow_writes: true,
+            approvals: ApprovalBroker::default(),
+        };
+        let app = router(state);
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/approvals")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let authorized = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/approvals")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn health_is_public() {
         let temp = tempfile::tempdir().unwrap();
         let config = Config::default();
@@ -391,6 +630,7 @@ mod tests {
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
+            approvals: ApprovalBroker::default(),
         };
         let response = router(state)
             .oneshot(
@@ -441,6 +681,7 @@ mod run_tests {
             approver: Arc::new(AutoApprover { allow: false }),
             token: None,
             allow_writes: false,
+            approvals: ApprovalBroker::default(),
         };
         let response = router(state)
             .oneshot(
@@ -463,6 +704,7 @@ mod run_tests {
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
+            approvals: ApprovalBroker::default(),
         };
         let response = router(state)
             .oneshot(
@@ -494,6 +736,7 @@ mod run_tests {
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
+            approvals: ApprovalBroker::default(),
         };
         let response = router(state)
             .oneshot(
@@ -546,6 +789,7 @@ mod run_tests {
             approver: Arc::new(AutoApprover { allow: true }),
             token: Some("secret".into()),
             allow_writes: false,
+            approvals: ApprovalBroker::default(),
         };
         let response = router(state)
             .oneshot(
@@ -633,6 +877,7 @@ mod stream_tests {
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
+            approvals: ApprovalBroker::default(),
         };
         let response = router(state)
             .oneshot(

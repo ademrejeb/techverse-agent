@@ -15,12 +15,13 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use args::{
-    AgentCommand, ChatArgs, Cli, Command, ConfigCommand, LocalCommand, McpCommand, MemoryCommand,
-    ModelCommand, ProviderCommand, ReplayCommand, RunArgs, SkillCommand,
+    AgentCommand, ChatArgs, Cli, Command, ConfigCommand, DiffArgs, LocalCommand, McpCommand,
+    MemoryCommand, ModelCommand, PluginCommand, ProviderCommand, ReplayCommand, ResumeArgs,
+    ReviewArgs, RunArgs, SkillCommand, TaskCommand, UndoArgs,
 };
 use tv_core::config::{ApprovalMode, Config, ModelConfig, ProviderConfig};
 use tv_core::credentials::CredentialStore;
-use tv_core::models::{AgentMode, ProviderKind, RunReport};
+use tv_core::models::{AgentMode, ProviderKind, RunReport, SessionState};
 use tv_core::{Paths, TvError, TvResult};
 use tv_integrations::replay::{LocalRecorder, ReplayAdapter};
 use tv_integrations::Integrations;
@@ -33,6 +34,29 @@ use tv_runtime::{
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `sandboxrs-windows` validates AppContainer support by launching the
+    // current executable as a probe helper. Handle those internal invocations
+    // before clap so enabling `sandbox = "app-container"` cannot recurse into
+    // the CLI or require a separate helper binary.
+    if std::env::var_os("SANDBOXRS_ATTACKER").is_some()
+        || std::env::var_os("SANDBOXRS_PROBE_SELF").is_some()
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        match args.first().map(String::as_str) {
+            Some("write") => {
+                if let Some(path) = args.get(1) {
+                    let allowed = std::fs::write(path, b"escape").is_ok();
+                    return ExitCode::from(if allowed { 0 } else { 1 });
+                }
+                return ExitCode::from(1);
+            }
+            Some("sleep") => {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                return ExitCode::SUCCESS;
+            }
+            _ => return ExitCode::SUCCESS,
+        }
+    }
     let cli = Cli::parse();
     let interactive = cli.command.is_none() || matches!(cli.command, Some(Command::Tui));
     let tui_mode = interactive && !cli.json && std::io::stdout().is_terminal();
@@ -68,6 +92,15 @@ fn init_tracing(quiet: bool) {
 async fn execute(cli: Cli) -> TvResult<i32> {
     let paths = Paths::resolve()?;
     paths.ensure()?;
+    // A process that died mid-run leaves its session in a non-terminal state.
+    // Five minutes protects a concurrently running agent from being marked.
+    if let Ok(store) = MemoryStore::open(&paths.database) {
+        if let Ok(recovered) = store.recover_interrupted_sessions(300) {
+            if recovered > 0 && std::env::var("TV_DEBUG").is_ok() {
+                eprintln!("recovered {recovered} interrupted session(s)");
+            }
+        }
+    }
     let cwd = std::env::current_dir().map_err(|error| TvError::Config(error.to_string()))?;
     let config_path = cli.config.unwrap_or_else(|| paths.config.clone());
     let json = cli.json;
@@ -158,6 +191,42 @@ async fn execute(cli: Cli) -> TvResult<i32> {
             let config = load_merged(&config_path, &cwd)?;
             tui::run(config, paths, cwd.clone()).await?;
             Ok(0)
+        }
+        Some(Command::SandboxExec {
+            program,
+            args,
+            workspace,
+            json: sandbox_json,
+        }) => {
+            let config = load_merged(&config_path, &cwd)?;
+            let workspace = workspace.unwrap_or(cwd);
+            let policy = tv_runtime::SandboxPolicy::from(&config.security);
+            let output = tv_runtime::sandbox::run(
+                &program,
+                &args,
+                &workspace,
+                config.security.sandbox_cpu_seconds.max(1),
+                &policy,
+            )
+            .await?;
+            let value = json!({
+                "program": program,
+                "args": args,
+                "backend": output.backend,
+                "success": output.success,
+                "exit_code": output.code,
+                "stdout": output.stdout,
+                "stderr": output.stderr,
+            });
+            if sandbox_json || json {
+                print_json(&value)?;
+            } else {
+                println!("backend: {}", value["backend"]);
+                println!("exit: {}", value["exit_code"]);
+                print!("{}", output.stdout);
+                eprint!("{}", output.stderr);
+            }
+            Ok(if output.success { 0 } else { 1 })
         }
         Some(Command::Completions { shell }) => {
             let mut command = Cli::command();
@@ -336,6 +405,10 @@ struct EvalCase {
     workspace: Option<PathBuf>,
     #[serde(default)]
     verification_commands: Vec<String>,
+    /// Copy the workspace to a temporary directory before running. The source
+    /// fixture is never modified.
+    #[serde(default)]
+    isolate: bool,
     #[serde(default)]
     expect: EvalExpectation,
 }
@@ -352,6 +425,15 @@ struct EvalExpectation {
     tool_names: Vec<String>,
     #[serde(default)]
     require_verification_success: bool,
+    /// Assert file contents in the evaluated workspace.
+    #[serde(default)]
+    files_contain: Vec<FileExpectation>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FileExpectation {
+    path: PathBuf,
+    contains: String,
 }
 
 fn default_eval_status() -> String {
@@ -366,8 +448,35 @@ impl Default for EvalExpectation {
             min_tool_calls: 0,
             tool_names: Vec::new(),
             require_verification_success: false,
+            files_contain: Vec::new(),
         }
     }
+}
+
+fn copy_workspace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(
+            name.to_string_lossy().as_ref(),
+            ".git" | "target" | "node_modules" | ".next" | "dist"
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let target = destination.join(&name);
+        if metadata.is_dir() {
+            copy_workspace(&path, &target)?;
+        } else if metadata.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
 }
 
 async fn eval_suite(
@@ -387,10 +496,36 @@ async fn eval_suite(
             .workspace
             .clone()
             .unwrap_or_else(|| workspace.to_path_buf());
-        let case_workspace = if case_workspace.is_absolute() {
+        let mut case_workspace = if case_workspace.is_absolute() {
             case_workspace
         } else {
             base.join(case_workspace)
+        };
+        let _isolated = if case.isolate {
+            match tempfile::tempdir() {
+                Ok(temp) => {
+                    if let Err(error) = copy_workspace(&case_workspace, temp.path()) {
+                        results.push(json!({
+                            "name": case.name,
+                            "passed": false,
+                            "error": format!("isolate workspace failed: {error}"),
+                        }));
+                        continue;
+                    }
+                    case_workspace = temp.path().to_path_buf();
+                    Some(temp)
+                }
+                Err(error) => {
+                    results.push(json!({
+                        "name": case.name,
+                        "passed": false,
+                        "error": format!("isolate workspace failed: {error}"),
+                    }));
+                    continue;
+                }
+            }
+        } else {
+            None
         };
         let runtime = AgentRuntime::new(RuntimeOptions {
             config: config.clone(),
@@ -400,7 +535,7 @@ async fn eval_suite(
                 .profile
                 .clone()
                 .unwrap_or_else(|| config.default_profile.clone()),
-            approver: Arc::new(AutoApprover { allow: false }),
+            approver: Arc::new(AutoApprover { allow: true }),
         })
         .await;
         let runtime = match runtime {
@@ -428,7 +563,11 @@ async fn eval_suite(
                     ));
                 }
                 for expected in &case.expect.answer_contains {
-                    if !report.answer.contains(expected) {
+                    if !report
+                        .answer
+                        .to_ascii_lowercase()
+                        .contains(&expected.to_ascii_lowercase())
+                    {
                         failures.push(format!("answer does not contain `{expected}`"));
                     }
                 }
@@ -525,6 +664,17 @@ fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
         "master_key_configured": Config::credentials_passphrase().is_some(),
         "providers_enabled": provider_count,
         "models": model_count,
+        "model_roles": config.roles,
+        "weak_local_models": config
+            .models
+            .iter()
+            .filter(|model| model.local && model.context_window <= 16_384)
+            .count(),
+        "hooks": config.hooks.hooks.len(),
+        "lsp": lsp,
+        "schema_version": schema_version,
+        "isolation_backends": tv_runtime::sandbox::backend_availability(),
+        "plans": plans,
         "sandbox": config.security.sandbox,
         "sandbox_memory_mb": config.security.sandbox_memory_mb,
         "sandbox_cpu_seconds": config.security.sandbox_cpu_seconds,
@@ -555,6 +705,48 @@ fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
             credentials, checks["master_key_configured"]
         );
         println!("providers: {provider_count} | models: {model_count}");
+        println!(
+            "roles: {} | hooks: {} | plans: {} | schema: {:?}",
+            if config.roles.is_empty() {
+                "routing".to_string()
+            } else {
+                config
+                    .roles
+                    .iter()
+                    .map(|(role, model)| format!("{role}={model}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+            config.hooks.hooks.len(),
+            plans,
+            schema_version
+        );
+        let backends = tv_runtime::sandbox::backend_availability();
+        if !backends.is_empty() {
+            println!(
+                "isolation backends: {}",
+                backends
+                    .iter()
+                    .map(|(name, usable, detail)| format!(
+                        "{name}={}{}",
+                        if *usable { "ready" } else { "unavailable" },
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({detail})")
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        println!(
+            "lsp: {}",
+            lsp.iter()
+                .map(|(extension, server)| format!("{extension}={server}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         println!(
             "sandbox: {:?} (memory {} MB, CPU {}s, processes {}) | embeddings: {:?}/{:?}",
             config.security.sandbox,
@@ -597,6 +789,8 @@ fn status(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
     let runs = memory.list_runs(10)?;
     let sessions = memory.list_sessions(10)?;
     let integrations = Integrations::from_config(&config.integrations);
+    let usage = memory.usage_summary().ok();
+    let plans = memory.list_plans(None, 20).unwrap_or_default();
     let value = json!({
         "version": tv_core::VERSION,
         "default_profile": config.default_profile,
@@ -607,6 +801,10 @@ fn status(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
         "sessions": sessions,
         "integrations": integrations.statuses(),
         "mcp_servers": config.mcp_servers.keys().collect::<Vec<_>>(),
+        "roles": config.roles,
+        "usage": usage,
+        "plans": plans,
+        "schema_version": memory.schema_version().ok(),
     });
     if json_output {
         print_json(&value)?;
@@ -958,7 +1156,19 @@ async fn run_command(
 ) -> TvResult<i32> {
     let mut config = load_merged(config_path, cwd)?;
     let default_profile = config.default_profile.clone();
-    let workspace = args.workspace.clone().unwrap_or_else(|| cwd.to_path_buf());
+    let mut workspace = args.workspace.clone().unwrap_or_else(|| cwd.to_path_buf());
+    if args.workspace.is_none() {
+        if let Some(resume) = &args.resume {
+            if let Ok(store) = MemoryStore::open(&paths.database) {
+                if let Ok(Some(session)) = store.get_session(resume) {
+                    let stored = PathBuf::from(&session.workspace);
+                    if stored.is_dir() {
+                        workspace = stored;
+                    }
+                }
+            }
+        }
+    }
     if args.yes {
         config.execution.approval = ApprovalMode::Allow;
     }
@@ -982,6 +1192,10 @@ async fn run_command(
     options.resume = args.resume;
     options.verification_commands = args.verify;
     options.max_iterations = args.max_steps;
+    options.plan_id = args.plan_id;
+    if args.no_plan {
+        options.auto_plan = Some(false);
+    }
     let stream = args.stream && !json_output;
     let saw_delta = Arc::new(AtomicBool::new(false));
     let printer = if stream {
@@ -1034,6 +1248,9 @@ async fn chat_command(
     })
     .await?;
     let mut session = args.session;
+    let mut selected_model: Option<String> = None;
+    let mut mode: Option<AgentMode> = None;
+    let mut last_context: Option<tv_core::models::ContextReport> = None;
     println!("TechVerse agent chat. /help for commands, /exit to quit.");
     loop {
         print!("\n> ");
@@ -1059,6 +1276,8 @@ async fn chat_command(
         }
         let mut options = RunOptions::new(task);
         options.session_id = session.clone();
+        options.model = selected_model.clone();
+        options.mode = mode;
         let report = runtime.run(options).await?;
         println!("\n{}", report.answer);
         if !report.verification.is_empty() {
@@ -1070,6 +1289,9 @@ async fn chat_command(
                 );
             }
         }
+        for warning in &report.warnings {
+            println!("warning: {warning}");
+        }
         if report.status != "completed" {
             println!(
                 "status: {} ({})",
@@ -1077,7 +1299,11 @@ async fn chat_command(
                 report.error.unwrap_or_default()
             );
         }
+        last_context = Some(report.context.clone());
         session = Some(report.session_id);
+        if mode == Some(AgentMode::Plan) {
+            mode = None;
+        }
     }
     Ok(0)
 }
