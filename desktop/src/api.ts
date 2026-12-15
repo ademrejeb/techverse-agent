@@ -1,7 +1,16 @@
 export interface AgentStatus {
   version: string;
   default_profile: string;
-  providers: { name: string; kind: string; base_url: string; enabled: boolean }[];
+  providers: {
+    name: string;
+    kind: string;
+    base_url: string;
+    enabled: boolean;
+    api_key_env?: string | null;
+    key_present?: boolean | null;
+    model_count?: number;
+  }[];
+  roles?: Record<string, string>;
   models: ModelConfig[];
   integrations: { name: string; available: boolean; detail: string }[];
   memory: number | null;
@@ -274,4 +283,44 @@ export interface ReplayEvent {
   timestamp?: string;
   type?: string;
   [key: string]: unknown;
+}
+
+export interface ProviderRow {
+  name: string;
+  kind: string;
+  base_url: string;
+  enabled: boolean;
+  api_key_env?: string | null;
+  key_present?: boolean | null;
+  model_count: number;
+  models: string[];
+}
+
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  kind: string;
+  base_url: string;
+  api_key_env?: string | null;
+  local: boolean;
+  notes: string;
+}
+
+export interface ProvidersResponse {
+  providers: ProviderRow[];
+  presets: ProviderPreset[];
+}
+
+export interface RoleInfo {
+  model: string | null;
+  role?: string | null;
+  mode?: string;
+  planner_model?: string | null;
+}
+
+export interface RolesResponse {
+  roles: Record<string, string>;
+  effective: Record<string, string | null>;
+  known_roles: string[];
+  profiles: Record<string, RoleInfo>;
 }

@@ -24,12 +24,14 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::info;
 
-use tv_core::config::{ApprovalMode, Config};
-use tv_core::models::{AgentMode, RunReport};
+use tv_core::config::{ApprovalMode, Config, ModelConfig, ProviderConfig};
+use tv_core::credentials::CredentialStore;
+use tv_core::models::{AgentMode, AgentRole, ProviderKind, RunReport};
 use tv_core::StreamEvent;
 use tv_core::{Paths, TvError, TvResult};
 use tv_integrations::Integrations;
 use tv_memory::MemoryStore;
+use tv_providers::Registry;
 use tv_runtime::{
     AgentRuntime, ApprovalRequest, Approver, AutoApprover, RunOptions, RuntimeOptions,
     SkillRegistry, SubagentFactory, SubagentRequest, ToolRegistry,
@@ -37,7 +39,8 @@ use tv_runtime::{
 
 #[derive(Clone)]
 pub struct ServerState {
-    pub config: Config,
+    pub config: Arc<tokio::sync::RwLock<Config>>,
+    pub config_path: PathBuf,
     pub paths: Paths,
     pub approver: Arc<dyn Approver>,
     pub token: Option<String>,
@@ -129,6 +132,7 @@ impl Approver for ApiApprover {
 
 pub async fn serve(
     config: Config,
+    config_path: PathBuf,
     paths: Paths,
     approver: Arc<dyn Approver>,
     allow_writes: bool,
@@ -163,7 +167,8 @@ pub async fn serve(
         let _ = store.recover_interrupted_sessions(300);
     }
     let state = ServerState {
-        config: config.clone(),
+        config: Arc::new(tokio::sync::RwLock::new(config.clone())),
+        config_path,
         paths: paths.clone(),
         approver,
         token,
@@ -188,6 +193,11 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/models", get(models))
         .route("/v1/agents", get(agents))
+        .route("/v1/agents/{name}/model", post(set_profile_model))
+        .route("/v1/roles", get(roles))
+        .route("/v1/roles/{role}", post(set_role))
+        .route("/v1/providers", get(providers).post(save_provider))
+        .route("/v1/models/discover", post(discover_models))
         .route("/v1/runs", get(runs))
         .route("/v1/metrics", get(metrics))
         .route("/v1/sessions", get(sessions))
@@ -334,25 +344,34 @@ fn cors_layer() -> CorsLayer {
 }
 
 async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let config = state.config.read().await;
     Json(json!({
         "ok": true,
         "name": "techverse-agent",
         "version": tv_core::VERSION,
         "workspace_default": std::env::current_dir().ok(),
-        "server": {"bind": state.config.server.bind, "port": state.config.server.port},
+        "server": {"bind": config.server.bind, "port": config.server.port},
     }))
 }
 
 async fn status(State(state): State<ServerState>) -> Json<serde_json::Value> {
-    let integrations = Integrations::from_config(&state.config.integrations);
+    let config = state.config.read().await.clone();
+    let integrations = Integrations::from_config(&config.integrations);
     let memory = MemoryStore::open(&state.paths.database).ok();
     Json(json!({
         "version": tv_core::VERSION,
-        "default_profile": state.config.default_profile,
-        "providers": state.config.providers.iter().map(|(name, provider)| json!({
-            "name": name, "kind": provider.kind, "base_url": provider.base_url, "enabled": provider.enabled
+        "default_profile": config.default_profile,
+        "providers": config.providers.iter().map(|(name, provider)| json!({
+            "name": name,
+            "kind": provider.kind,
+            "base_url": provider.base_url,
+            "enabled": provider.enabled,
+            "api_key_env": provider.api_key_env,
+            "key_present": provider.api_key_env.as_deref().map(|env| std::env::var(env).map(|value| !value.trim().is_empty()).unwrap_or(false)),
+            "model_count": config.models.iter().filter(|model| model.provider == *name).count(),
         })).collect::<Vec<_>>(),
-        "models": state.config.models,
+        "models": config.models,
+        "roles": config.roles,
         "integrations": integrations.statuses(),
         "memory": memory.as_ref().and_then(|store| store.count_memories().ok()),
         "runs": memory.as_ref().and_then(|store| store.list_runs(5).ok()).map(|runs| runs.len()),
@@ -361,11 +380,17 @@ async fn status(State(state): State<ServerState>) -> Json<serde_json::Value> {
 }
 
 async fn models(State(state): State<ServerState>) -> Json<serde_json::Value> {
-    Json(json!({ "models": state.config.models }))
+    let config = state.config.read().await;
+    Json(json!({ "models": config.models }))
 }
 
 async fn agents(State(state): State<ServerState>) -> Json<serde_json::Value> {
-    Json(json!({ "agents": state.config.profiles }))
+    let config = state.config.read().await;
+    Json(json!({
+        "agents": config.profiles,
+        "default_profile": config.default_profile,
+        "roles": config.roles,
+    }))
 }
 
 async fn runs(State(state): State<ServerState>) -> Json<serde_json::Value> {
@@ -686,11 +711,7 @@ async fn skills(
         .workspace
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let dirs = [
-        state.paths.skills.clone(),
-        workspace.join(".tv").join("skills"),
-        workspace.join(".agent").join("skills"),
-    ];
+    let dirs = tv_runtime::skills::workspace_skill_dirs(&state.paths, &workspace);
     match SkillRegistry::load_dirs(&dirs) {
         Ok(registry) => Json(json!({
             "skills": registry.list().iter().map(|skill| json!({
@@ -729,8 +750,9 @@ async fn memory(
 }
 
 async fn mcp_servers(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let config = state.config.read().await;
     Json(json!({
-        "servers": state.config.mcp_servers.iter().map(|(name, server)| json!({
+        "servers": config.mcp_servers.iter().map(|(name, server)| json!({
             "name": name,
             "transport": server.transport,
             "enabled": server.enabled,
@@ -738,6 +760,345 @@ async fn mcp_servers(State(state): State<ServerState>) -> Json<serde_json::Value
             "url": server.url,
         })).collect::<Vec<_>>()
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+fn provider_kind(
+    value: Option<&str>,
+    preset: Option<&tv_providers::catalog::Preset>,
+) -> TvResult<ProviderKind> {
+    match value.map(|kind| kind.to_ascii_lowercase()).as_deref() {
+        Some("openai") => Ok(ProviderKind::Openai),
+        Some("anthropic") => Ok(ProviderKind::Anthropic),
+        Some("ollama") => Ok(ProviderKind::Ollama),
+        Some("custom") => Ok(ProviderKind::Custom),
+        Some(other) => Err(TvError::Config(format!("unknown provider kind `{other}`"))),
+        None => Ok(preset
+            .map(|preset| preset.kind)
+            .unwrap_or(ProviderKind::Openai)),
+    }
+}
+
+async fn providers(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let config = state.config.read().await.clone();
+    let rows: Vec<serde_json::Value> = config
+        .providers
+        .iter()
+        .map(|(name, provider)| {
+            json!({
+                "name": name,
+                "kind": provider.kind,
+                "base_url": provider.base_url,
+                "enabled": provider.enabled,
+                "api_key_env": provider.api_key_env,
+                "key_present": provider.api_key_env.as_deref().map(|env| {
+                    std::env::var(env).map(|value| !value.trim().is_empty()).unwrap_or(false)
+                }),
+                "model_count": config.models.iter().filter(|model| model.provider == *name).count(),
+                "models": config.models.iter().filter(|model| model.provider == *name).map(|model| format!("{}/{}", model.provider, model.id)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let presets: Vec<serde_json::Value> = tv_providers::catalog()
+        .into_iter()
+        .map(|preset| {
+            json!({
+                "id": preset.id,
+                "name": preset.name,
+                "kind": preset.kind,
+                "base_url": preset.base_url,
+                "api_key_env": preset.api_key_env,
+                "local": preset.local,
+                "notes": preset.notes,
+            })
+        })
+        .collect();
+    Json(json!({"providers": rows, "presets": presets}))
+}
+
+async fn save_provider(
+    State(state): State<ServerState>,
+    Json(body): Json<ProviderBody>,
+) -> Response {
+    let result = async {
+        let preset = body.preset.as_deref().and_then(tv_providers::find);
+        let name = body
+            .name
+            .clone()
+            .or_else(|| preset.as_ref().map(|preset| preset.id.to_string()))
+            .ok_or_else(|| TvError::Config("provider name or preset is required".into()))?;
+        if name.trim().is_empty() || name.contains(char::is_whitespace) {
+            return Err(TvError::Config(
+                "provider name must be a single token".into(),
+            ));
+        }
+        let kind = provider_kind(body.kind.as_deref(), preset.as_ref())?;
+        let base_url = body
+            .base_url
+            .clone()
+            .or_else(|| preset.as_ref().map(|preset| preset.base_url.to_string()))
+            .ok_or_else(|| TvError::Config("base_url or preset is required".into()))?;
+        let api_key_env = body.api_key_env.clone().or_else(|| {
+            preset
+                .as_ref()
+                .and_then(|preset| preset.api_key_env.map(str::to_string))
+        });
+        let mut config = state.config.write().await;
+        config.providers.insert(
+            name.clone(),
+            ProviderConfig {
+                kind,
+                base_url,
+                api_key_env,
+                headers: Default::default(),
+                organization: None,
+                timeout_seconds: 120,
+                enabled: body.enabled.unwrap_or(true),
+            },
+        );
+        if let Some(key) = body.api_key.as_deref().filter(|key| !key.trim().is_empty()) {
+            let passphrase = Config::credentials_passphrase().ok_or_else(|| {
+                TvError::Config(
+                    "set TV_MASTER_KEY or TV_PASSPHRASE before storing an API key".into(),
+                )
+            })?;
+            let mut store = CredentialStore::open(&state.paths.credentials, passphrase)?;
+            store.set(&name, key.trim())?;
+        }
+        if let Some(model_id) = body
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+        {
+            if !config
+                .models
+                .iter()
+                .any(|model| model.provider == name && model.id == model_id)
+            {
+                config.models.push(ModelConfig {
+                    provider: name.clone(),
+                    id: model_id.to_string(),
+                    display_name: model_id.to_string(),
+                    context_window: 32_000,
+                    max_output_tokens: 4096,
+                    tools: true,
+                    structured_output: true,
+                    vision: false,
+                    local: matches!(kind, ProviderKind::Ollama),
+                    ..Default::default()
+                });
+            }
+        }
+        config.validate()?;
+        config.save(&state.config_path)?;
+        Ok::<_, TvError>(json!({"saved": true, "name": name}))
+    }
+    .await;
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+async fn discover_models(State(state): State<ServerState>) -> Response {
+    let result = async {
+        let config = state.config.read().await.clone();
+        let registry = Registry::from_config(&config, &state.paths)?;
+        let discovered = registry.discover_models().await;
+        let mut added = Vec::new();
+        let mut errors = Vec::new();
+        let mut guard = state.config.write().await;
+        for (provider, result) in discovered {
+            match result {
+                Ok(models) => {
+                    for model in models {
+                        if !guard
+                            .models
+                            .iter()
+                            .any(|item| item.provider == provider && item.id == model.id)
+                        {
+                            guard
+                                .models
+                                .push(tv_providers::config_from_discovered(&provider, &model));
+                            added.push(format!("{}/{}", provider, model.id));
+                        }
+                    }
+                }
+                Err(error) => errors.push(format!("{provider}: {error}")),
+            }
+        }
+        guard.save(&state.config_path)?;
+        Ok::<_, TvError>(json!({
+            "added": added,
+            "total": guard.models.len(),
+            "errors": errors,
+        }))
+    }
+    .await;
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+fn known_roles_json(config: &Config) -> serde_json::Value {
+    let roles = [
+        AgentRole::Default,
+        AgentRole::Planner,
+        AgentRole::Coder,
+        AgentRole::Reviewer,
+        AgentRole::Thinking,
+        AgentRole::Fast,
+        AgentRole::Explorer,
+        AgentRole::Debugger,
+        AgentRole::Summarizer,
+        AgentRole::Commit,
+        AgentRole::Vision,
+        AgentRole::Embedding,
+    ];
+    let effective: BTreeMap<&str, Option<&str>> = roles
+        .iter()
+        .map(|role| (role.label(), config.role_model(*role)))
+        .collect();
+    json!({
+        "roles": config.roles,
+        "effective": effective,
+        "known_roles": roles.iter().map(|role| role.label()).collect::<Vec<_>>(),
+        "profiles": config.profiles.iter().map(|(name, profile)| (name.clone(), json!({
+            "model": profile.model,
+            "role": profile.role,
+            "mode": profile.mode,
+            "planner_model": profile.planner_model,
+        }))).collect::<BTreeMap<_, _>>(),
+    })
+}
+
+async fn roles(State(state): State<ServerState>) -> Json<serde_json::Value> {
+    let config = state.config.read().await.clone();
+    Json(known_roles_json(&config))
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelBindingBody {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+fn model_known(config: &Config, key: &str) -> bool {
+    config.models.iter().any(|model| {
+        format!("{}/{}", model.provider, model.id).eq_ignore_ascii_case(key)
+            || model.id.eq_ignore_ascii_case(key)
+    })
+}
+
+async fn set_role(
+    State(state): State<ServerState>,
+    AxumPath(role): AxumPath<String>,
+    Json(body): Json<ModelBindingBody>,
+) -> Response {
+    let result = async {
+        if AgentRole::parse(&role).is_none() {
+            return Err(TvError::Config(format!("unknown model role `{role}`")));
+        }
+        let mut config = state.config.write().await;
+        match body
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(model) => {
+                if !model_known(&config, model) {
+                    return Err(TvError::Config(format!(
+                        "model `{model}` is not configured"
+                    )));
+                }
+                config.roles.insert(role, model.to_string());
+            }
+            None => {
+                config.roles.remove(&role);
+            }
+        }
+        config.validate()?;
+        config.save(&state.config_path)?;
+        Ok::<_, TvError>(known_roles_json(&config))
+    }
+    .await;
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+async fn set_profile_model(
+    State(state): State<ServerState>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ModelBindingBody>,
+) -> Response {
+    let result = async {
+        let mut config = state.config.write().await;
+        if !config.profiles.contains_key(&name) {
+            return Err(TvError::Config(format!("unknown agent profile `{name}`")));
+        }
+        let model = body
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if let Some(model) = &model {
+            if !model_known(&config, model) {
+                return Err(TvError::Config(format!(
+                    "model `{model}` is not configured"
+                )));
+            }
+        }
+        if let Some(role) = body.role.as_deref() {
+            let trimmed = role.trim();
+            if !trimmed.is_empty() && AgentRole::parse(trimmed).is_none() {
+                return Err(TvError::Config(format!("unknown role `{trimmed}`")));
+            }
+        }
+        let profile = config.profiles.get_mut(&name).expect("profile checked");
+        profile.model = model;
+        if let Some(role) = body.role.as_deref() {
+            let trimmed = role.trim();
+            profile.role = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        config.validate()?;
+        config.save(&state.config_path)?;
+        Ok::<_, TvError>(json!({"saved": true, "profile": name}))
+    }
+    .await;
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
 }
 
 async fn tools() -> Json<serde_json::Value> {
@@ -754,8 +1115,8 @@ async fn delegate(State(state): State<ServerState>, Json(body): Json<SubagentReq
             .into_response();
     }
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let factory =
-        SubagentFactory::new(state.config.clone(), state.paths, workspace, state.approver);
+    let config = state.config.read().await.clone();
+    let factory = SubagentFactory::new(config, state.paths, workspace, state.approver);
     match factory.run(body).await {
         Ok(result) => Json(result).into_response(),
         Err(error) => ApiError(error).into_response(),
@@ -840,7 +1201,9 @@ async fn execute_run_with_sink(
     let workspace = body
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let mut config = state.config.clone();
+    let snapshot = state.config.read().await.clone();
+    let default_profile = snapshot.default_profile.clone();
+    let mut config = snapshot;
     if !state.allow_writes {
         if !body.verification_commands.is_empty() {
             return Err(TvError::Policy(
@@ -865,9 +1228,7 @@ async fn execute_run_with_sink(
         config,
         paths: state.paths,
         workspace,
-        profile: body
-            .profile
-            .unwrap_or_else(|| state.config.default_profile.clone()),
+        profile: body.profile.unwrap_or(default_profile),
         approver,
     })
     .await?;
@@ -974,7 +1335,8 @@ mod tests {
     async fn approvals_endpoint_is_authenticated() {
         let temp = tempfile::tempdir().unwrap();
         let state = ServerState {
-            config: Config::default(),
+            config: Arc::new(tokio::sync::RwLock::new(Config::default())),
+            config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
@@ -1012,7 +1374,8 @@ mod tests {
         let config = Config::default();
         let paths = Paths::for_home(temp.path());
         let state = ServerState {
-            config,
+            config: Arc::new(tokio::sync::RwLock::new(config)),
+            config_path: temp.path().join("config.toml"),
             paths,
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
@@ -1029,6 +1392,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod config_api_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    fn state(temp: &tempfile::TempDir) -> ServerState {
+        let paths = Paths::for_home(temp.path().join("home"));
+        paths.ensure().unwrap();
+        let mut config = Config::default();
+        config.models.push(ModelConfig {
+            provider: "ollama".into(),
+            id: "qwen2.5-coder:7b".into(),
+            display_name: "qwen2.5-coder:7b".into(),
+            context_window: 32_000,
+            max_output_tokens: 4096,
+            tools: true,
+            local: true,
+            ..Default::default()
+        });
+        ServerState {
+            config: Arc::new(tokio::sync::RwLock::new(config)),
+            config_path: temp.path().join("config.toml"),
+            paths,
+            approver: Arc::new(AutoApprover { allow: false }),
+            token: Some("secret".into()),
+            allow_writes: false,
+            approvals: ApprovalBroker::default(),
+        }
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let body = match body {
+            Some(body) => Body::from(body.to_string()),
+            None => Body::empty(),
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn provider_and_model_routing_endpoints_persist() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = router(state(&temp));
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/roles/planner",
+            Some(json!({"model":"ollama/qwen2.5-coder:7b"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["roles"]["planner"], "ollama/qwen2.5-coder:7b");
+        assert_eq!(body["effective"]["planner"], "ollama/qwen2.5-coder:7b");
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/agents/engineer/model",
+            Some(json!({"model":"ollama/qwen2.5-coder:7b","role":"coder"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, roles) = call(&app, "GET", "/v1/roles", None).await;
+        assert_eq!(
+            roles["profiles"]["engineer"]["model"],
+            "ollama/qwen2.5-coder:7b"
+        );
+        assert_eq!(roles["profiles"]["engineer"]["role"], "coder");
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/providers",
+            Some(json!({
+                "name": "local-ollama",
+                "kind": "ollama",
+                "base_url": "http://127.0.0.1:11434"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, providers) = call(&app, "GET", "/v1/providers", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(providers["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|provider| provider["name"] == "local-ollama"));
+        assert!(temp.path().join("config.toml").is_file());
+    }
+
+    #[tokio::test]
+    async fn unknown_role_and_model_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = router(state(&temp));
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/roles/not-a-role",
+            Some(json!({"model":"ollama/qwen2.5-coder:7b"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/roles/planner",
+            Some(json!({"model":"missing/model"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
 
@@ -1063,7 +1559,8 @@ mod run_tests {
     async fn missing_server_token_fails_closed() {
         let temp = tempfile::tempdir().unwrap();
         let state = ServerState {
-            config: Config::default(),
+            config: Arc::new(tokio::sync::RwLock::new(Config::default())),
+            config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
             approver: Arc::new(AutoApprover { allow: false }),
             token: None,
@@ -1116,7 +1613,8 @@ mod run_tests {
                 .unwrap();
         }
         let state = ServerState {
-            config: Config::default(),
+            config: Arc::new(tokio::sync::RwLock::new(Config::default())),
+            config_path: temp.path().join("config.toml"),
             paths,
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
@@ -1225,7 +1723,8 @@ mod run_tests {
             .unwrap();
         }
         let state = ServerState {
-            config: Config::default(),
+            config: Arc::new(tokio::sync::RwLock::new(Config::default())),
+            config_path: temp.path().join("config.toml"),
             paths,
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
@@ -1298,7 +1797,8 @@ mod run_tests {
     async fn read_only_server_rejects_verification_commands() {
         let temp = tempfile::tempdir().unwrap();
         let state = ServerState {
-            config: Config::default(),
+            config: Arc::new(tokio::sync::RwLock::new(Config::default())),
+            config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
@@ -1330,7 +1830,8 @@ mod run_tests {
     async fn hostile_cors_origin_is_not_allowed() {
         let temp = tempfile::tempdir().unwrap();
         let state = ServerState {
-            config: Config::default(),
+            config: Arc::new(tokio::sync::RwLock::new(Config::default())),
+            config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
@@ -1383,7 +1884,8 @@ mod run_tests {
         let paths = Paths::for_home(temp.path().join("home"));
         paths.ensure().unwrap();
         let state = ServerState {
-            config,
+            config: Arc::new(tokio::sync::RwLock::new(config)),
+            config_path: temp.path().join("config.toml"),
             paths,
             approver: Arc::new(AutoApprover { allow: true }),
             token: Some("secret".into()),
@@ -1471,7 +1973,8 @@ mod stream_tests {
         let paths = Paths::for_home(temp.path().join("home"));
         paths.ensure().unwrap();
         let state = ServerState {
-            config,
+            config: Arc::new(tokio::sync::RwLock::new(config)),
+            config_path: temp.path().join("config.toml"),
             paths,
             approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),

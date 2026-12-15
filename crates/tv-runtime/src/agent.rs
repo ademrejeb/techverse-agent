@@ -30,7 +30,7 @@ use crate::journal::FileJournal;
 use crate::lsp::LspManager;
 use crate::mcp;
 use crate::plugins::PluginRegistry;
-use crate::skills::SkillRegistry;
+use crate::skills::{workspace_skill_dirs, SkillRegistry};
 use crate::subagents::SubagentFactory;
 use crate::tools::{PlanState, ToolContext, ToolRegistry};
 
@@ -159,11 +159,7 @@ impl AgentRuntime {
         let memory = MemoryStore::open(&paths.database)?
             .with_ann_config(config.memory.ann_clusters, config.memory.ann_probe);
         let integrations = Integrations::from_config(&config.integrations);
-        let skill_dirs = [
-            paths.skills.clone(),
-            workspace.join(".tv").join("skills"),
-            workspace.join(".agent").join("skills"),
-        ];
+        let skill_dirs = workspace_skill_dirs(&paths, &workspace);
         let skills = Arc::new(SkillRegistry::load_dirs(&skill_dirs)?);
         let mut tools = ToolRegistry::builtin();
         let (mcp_tools, mcp_names, mcp_results) = mcp::connect_servers(&config.mcp_servers).await;
@@ -212,10 +208,6 @@ impl AgentRuntime {
         })
     }
 
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }
@@ -230,6 +222,18 @@ impl AgentRuntime {
 
     pub fn mcp_status(&self) -> &[(String, String)] {
         &self.mcp_reports
+    }
+
+    pub fn skill_catalog(&self) -> Vec<(String, String)> {
+        self.skills
+            .list()
+            .iter()
+            .map(|skill| (skill.name.clone(), skill.description.clone()))
+            .collect()
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
     }
     pub fn tool_names(&self) -> Vec<String> {
         self.tools
@@ -1700,12 +1704,18 @@ impl AgentRuntime {
         profile: &tv_core::config::AgentProfile,
     ) -> TvResult<ModelProfile> {
         let role = infer_role(mode, profile, &self.profile_name);
-        if let Some(configured) = self.config.role_model(role) {
-            let model = self.resolve_model(configured)?;
-            self.registry.provider(&model.provider)?;
-            return Ok(model);
-        }
-        if let Some(configured) = &profile.model {
+        // Explicit per-agent pins win over role defaults; role pins apply when
+        // the agent has no explicit model (or for delegated roles).
+        let configured = profile
+            .model
+            .as_deref()
+            .or_else(|| {
+                (role == AgentRole::Planner)
+                    .then_some(profile.planner_model.as_deref())
+                    .flatten()
+            })
+            .or_else(|| self.config.role_model(role));
+        if let Some(configured) = configured {
             let model = self.resolve_model(configured)?;
             self.registry.provider(&model.provider)?;
             return Ok(model);

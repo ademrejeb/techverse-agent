@@ -89,6 +89,27 @@ fn init_tracing(quiet: bool) {
     }
 }
 
+fn resolve_tui_target(cwd: &Path, target: Option<&str>) -> TvResult<(PathBuf, Option<String>)> {
+    let Some(target) = target.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok((cwd.to_path_buf(), None));
+    };
+    let candidate = Path::new(target);
+    if candidate.is_dir() {
+        let workspace = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            cwd.join(candidate)
+        };
+        return Ok((workspace.canonicalize().unwrap_or(workspace), None));
+    }
+    if target.contains(['/', '\\']) && !candidate.exists() {
+        return Err(TvError::Config(format!(
+            "workspace directory `{target}` does not exist"
+        )));
+    }
+    Ok((cwd.to_path_buf(), Some(target.to_string())))
+}
+
 async fn execute(cli: Cli) -> TvResult<i32> {
     let paths = Paths::resolve()?;
     paths.ensure()?;
@@ -104,13 +125,22 @@ async fn execute(cli: Cli) -> TvResult<i32> {
     let cwd = std::env::current_dir().map_err(|error| TvError::Config(error.to_string()))?;
     let config_path = cli.config.unwrap_or_else(|| paths.config.clone());
     let json = cli.json;
+    let target = cli.target;
     let command = cli.command;
+    let (tui_workspace, initial_task) = resolve_tui_target(&cwd, target.as_deref())?;
 
     match command {
         None => {
-            let config = load_merged(&config_path, &cwd)?;
+            let config = load_merged(&config_path, &tui_workspace)?;
             if !json && std::io::stdout().is_terminal() {
-                tui::run(config, paths, cwd.clone()).await?;
+                tui::run(
+                    config,
+                    config_path.clone(),
+                    paths,
+                    tui_workspace,
+                    initial_task,
+                )
+                .await?;
             } else {
                 print_dashboard(&config, &paths, json)?;
             }
@@ -229,6 +259,7 @@ async fn execute(cli: Cli) -> TvResult<i32> {
             let config = load_merged(&config_path, &cwd)?;
             tv_server::serve(
                 config,
+                config_path.clone(),
                 paths,
                 Arc::new(AutoApprover { allow: true }),
                 allow_writes,
@@ -241,8 +272,15 @@ async fn execute(cli: Cli) -> TvResult<i32> {
             eval_command(&config, &paths, &cwd, suite.as_deref(), json).await
         }
         Some(Command::Tui) => {
-            let config = load_merged(&config_path, &cwd)?;
-            tui::run(config, paths, cwd.clone()).await?;
+            let config = load_merged(&config_path, &tui_workspace)?;
+            tui::run(
+                config,
+                config_path.clone(),
+                paths,
+                tui_workspace,
+                initial_task,
+            )
+            .await?;
             Ok(0)
         }
         Some(Command::SandboxExec {
@@ -2175,14 +2213,17 @@ fn restore_command(
 
 async fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) -> TvResult<i32> {
     let mut registry = SkillRegistry::load_dirs(std::slice::from_ref(&paths.skills))?;
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workspace_registry =
+        SkillRegistry::load_dirs(&tv_runtime::skills::workspace_skill_dirs(paths, &workspace))?;
     match command {
         SkillCommand::List => {
             if json_output {
-                print_json(&registry.list())?;
-            } else if registry.list().is_empty() {
-                println!("no skills installed in {}", paths.skills.display());
+                print_json(&workspace_registry.list())?;
+            } else if workspace_registry.list().is_empty() {
+                println!("no skills discovered in {}", workspace.display());
             } else {
-                for skill in registry.list() {
+                for skill in workspace_registry.list() {
                     println!(
                         "{:<24} {}",
                         skill.name,
@@ -2301,7 +2342,7 @@ async fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) 
             Ok(0)
         }
         SkillCommand::Inspect { name } => {
-            let skill = registry
+            let skill = workspace_registry
                 .get(&name)
                 .ok_or_else(|| TvError::NotFound(format!("skill `{name}`")))?;
             if json_output {
@@ -2352,7 +2393,7 @@ async fn skill_command(command: SkillCommand, paths: &Paths, json_output: bool) 
                 }
                 return Ok(0);
             }
-            let matches: Vec<_> = registry
+            let matches: Vec<_> = workspace_registry
                 .list()
                 .iter()
                 .filter(|skill| {

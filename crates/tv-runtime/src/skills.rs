@@ -128,7 +128,8 @@ impl SkillRegistry {
     }
 
     pub fn load_dirs(dirs: &[PathBuf]) -> TvResult<Self> {
-        let mut skills = Vec::new();
+        let mut skills: std::collections::BTreeMap<String, Skill> =
+            std::collections::BTreeMap::new();
         for dir in dirs {
             if !dir.exists() {
                 continue;
@@ -136,18 +137,28 @@ impl SkillRegistry {
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                if path.is_dir() {
+                let skill = if path.is_dir() {
                     let skill_file = path.join("SKILL.md");
                     if skill_file.exists() {
-                        skills.push(parse_skill(&skill_file, "local")?);
+                        Some(parse_skill(&skill_file, "local")?)
+                    } else {
+                        None
                     }
                 } else if path.extension().and_then(|value| value.to_str()) == Some("md") {
-                    skills.push(parse_skill(&path, "local")?);
+                    Some(parse_skill(&path, "local")?)
+                } else {
+                    None
+                };
+                if let Some(skill) = skill {
+                    // Later roots win when the same skill exists in the user
+                    // directory, the workspace and an ancestor `.agent/skills`.
+                    skills.insert(skill.name.clone(), skill);
                 }
             }
         }
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Self { skills })
+        Ok(Self {
+            skills: skills.into_values().collect(),
+        })
     }
 
     pub fn list(&self) -> &[Skill] {
@@ -393,6 +404,25 @@ fn find_skill_files(root: &Path) -> TvResult<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Skill roots for a workspace: user-installed skills, workspace-local skills
+/// (`.tv/skills`, `.agent/skills`, `skills`) and shared `.agent/skills` roots
+/// in nearby ancestors. This makes ninja-level shared skills such as ponytail
+/// and context-sync visible without copying them into every project.
+pub fn workspace_skill_dirs(paths: &tv_core::Paths, workspace: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        paths.skills.clone(),
+        workspace.join(".tv").join("skills"),
+        workspace.join(".agent").join("skills"),
+        workspace.join("skills"),
+    ];
+    for ancestor in workspace.ancestors().skip(1).take(6) {
+        dirs.push(ancestor.join(".agent").join("skills"));
+        dirs.push(ancestor.join(".omp").join("skills"));
+    }
+    dirs.dedup();
+    dirs
+}
+
 pub fn parse_skill(path: &Path, source: &str) -> TvResult<Skill> {
     let text = std::fs::read_to_string(path)?;
     let mut name = path
@@ -408,12 +438,44 @@ pub fn parse_skill(path: &Path, source: &str) -> TvResult<Skill> {
         if let Some(end) = after_open.find("\n---") {
             let header = &after_open[..end];
             body = after_open[end + 4..].trim().to_string();
-            for line in header.lines() {
-                let Some((key, value)) = line.split_once(':') else {
+            let lines: Vec<&str> = header.lines().collect();
+            let mut index = 0;
+            while index < lines.len() {
+                let line = lines[index];
+                let Some((key, raw_value)) = line.split_once(':') else {
+                    index += 1;
                     continue;
                 };
-                let value = value.trim().trim_matches('"').trim_matches('\'');
-                match key.trim() {
+                let key = key.trim();
+                let raw = raw_value.trim();
+                if matches!(raw, ">" | "|" | ">-" | "|-") {
+                    let mut parts = Vec::new();
+                    index += 1;
+                    while index < lines.len()
+                        && (lines[index].starts_with(' ')
+                            || lines[index].starts_with('\t')
+                            || lines[index].trim().is_empty())
+                    {
+                        let part = lines[index].trim();
+                        if !part.is_empty() {
+                            parts.push(part);
+                        }
+                        index += 1;
+                    }
+                    let value = if raw.starts_with('|') {
+                        parts.join("\n")
+                    } else {
+                        parts.join(" ")
+                    };
+                    match key {
+                        "description" => description = value,
+                        "name" => name = value,
+                        _ => {}
+                    }
+                    continue;
+                }
+                let value = raw.trim_matches('"').trim_matches('\'');
+                match key {
                     "name" => name = value.to_string(),
                     "description" => description = value.to_string(),
                     "tags" => {
@@ -426,6 +488,7 @@ pub fn parse_skill(path: &Path, source: &str) -> TvResult<Skill> {
                     }
                     _ => {}
                 }
+                index += 1;
             }
         }
     }

@@ -11,8 +11,12 @@ import {
   type Connection,
   type Metrics,
   type Plan,
+  type ProviderPreset,
+  type ProviderRow,
+  type ProvidersResponse,
   type ReplayEvent,
   type ReplayRecording,
+  type RolesResponse,
   type RunReport,
   type Session,
   type StreamEvent,
@@ -27,6 +31,8 @@ type Screen =
   | "changes"
   | "replay"
   | "metrics"
+  | "providers"
+  | "routing"
   | "tools"
   | "catalog"
   | "settings";
@@ -54,15 +60,66 @@ const SCREENS: { id: Screen; label: string; key: string }[] = [
   { id: "changes", label: "Changes", key: "5" },
   { id: "replay", label: "Replay", key: "8" },
   { id: "metrics", label: "Usage", key: "6" },
+  { id: "providers", label: "Providers", key: "p" },
+  { id: "routing", label: "Models & roles", key: "m" },
   { id: "tools", label: "Tools", key: "7" },
   { id: "catalog", label: "Catalog", key: "9" },
   { id: "settings", label: "Settings", key: "," },
 ];
 
 function errorText(error: unknown): string {
-  if (error instanceof ApiError) return `${error.status}: ${error.message}`;
+  if (error instanceof ApiError) {
+    if (error.status === 401) {
+      return "API token rejected. Copy the token from the agent data folder (server.token) into Settings.";
+    }
+    return `${error.status}: ${error.message}`;
+  }
+  if (error instanceof TypeError && /fetch|network/i.test(error.message)) {
+    return "Cannot reach the local agent API. Start it with `tv serve`, then press reconnect.";
+  }
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+function baseName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  return trimmed.split(/[\\/]/).pop() || trimmed;
+}
+
+const PROJECTS_KEY = "tv.desktop.projects";
+
+function loadProjects(): string[] {
+  try {
+    const raw = localStorage.getItem(PROJECTS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberProject(path: string, current: string[]): string[] {
+  const next = [path, ...current.filter((item) => item !== path)].slice(0, 8);
+  localStorage.setItem(PROJECTS_KEY, JSON.stringify(next));
+  return next;
+}
+
+function LogoMark() {
+  return (
+    <svg viewBox="0 0 40 40" className="logo-mark" role="img" aria-label="TechVerse Agent">
+      <defs>
+        <linearGradient id="tv-logo-gradient" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#38bdf8" />
+          <stop offset="0.55" stopColor="#818cf8" />
+          <stop offset="1" stopColor="#a78bfa" />
+        </linearGradient>
+      </defs>
+      <rect x="2.5" y="2.5" width="35" height="35" rx="10" fill="#0b1017" stroke="url(#tv-logo-gradient)" strokeWidth="2" />
+      <path d="M11 13.5h18M20 13.5v14" stroke="url(#tv-logo-gradient)" strokeWidth="3.4" strokeLinecap="round" />
+      <circle cx="28.5" cy="27.5" r="2.4" fill="#34d399" />
+      <path d="M9.5 28.5c3.2-1.6 5.8-1.6 8 0" stroke="#38bdf8" strokeWidth="1.8" strokeLinecap="round" fill="none" opacity="0.8" />
+    </svg>
+  );
 }
 
 function Markdownish({ text }: { text: string }) {
@@ -93,6 +150,17 @@ export default function App() {
   const [agentInfo, setAgentInfo] = useState<Record<string, { mode?: string; model?: string | null; tools?: string[] }>>({});
   const [skills, setSkills] = useState<{ name: string; description: string; path: string; source?: string }[]>([]);
   const [mcpServers, setMcpServers] = useState<{ name: string; transport: string; enabled: boolean; command?: string | null; url?: string | null }[]>([]);
+  const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
+  const [providerPresets, setProviderPresets] = useState<ProviderPreset[]>([]);
+  const [rolesInfo, setRolesInfo] = useState<RolesResponse | null>(null);
+  const [providerDraft, setProviderDraft] = useState({
+    preset: "",
+    name: "",
+    base_url: "",
+    api_key_env: "",
+    api_key: "",
+    model: "",
+  });
   const [memoryRecords, setMemoryRecords] = useState<{ id: string; kind: string; content: string; confidence: number; source: string }[]>([]);
   const [memoryQuery, setMemoryQuery] = useState("");
   const [diff, setDiff] = useState("");
@@ -102,6 +170,7 @@ export default function App() {
   const [replayEvents, setReplayEvents] = useState<ReplayEvent[]>([]);
   const [replayRun, setReplayRun] = useState("");
   const [workspace, setWorkspace] = useState("");
+  const [recentProjects, setRecentProjects] = useState<string[]>(loadProjects);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -141,7 +210,7 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [nextStatus, nextSessions, nextPlans, nextMetrics, nextTools, nextAgents, nextSkills, nextMcp, nextMemory] =
+      const [nextStatus, nextSessions, nextPlans, nextMetrics, nextTools, nextAgents, nextSkills, nextMcp, nextMemory, nextProviders, nextRoles] =
         await Promise.all([
           api<AgentStatus>(connection, "/v1/status"),
           api<{ sessions: Session[] }>(connection, "/v1/sessions?limit=30"),
@@ -152,6 +221,8 @@ export default function App() {
           api<{ skills: { name: string; description: string; path: string; source?: string }[] }>(connection, "/v1/skills"),
           api<{ servers: { name: string; transport: string; enabled: boolean; command?: string | null; url?: string | null }[] }>(connection, "/v1/mcp"),
           api<{ memory: { id: string; kind: string; content: string; confidence: number; source: string }[] }>(connection, "/v1/memory?limit=30"),
+          api<ProvidersResponse>(connection, "/v1/providers"),
+          api<RolesResponse>(connection, "/v1/roles"),
         ]);
       setStatus(nextStatus);
       setSessions(nextSessions.sessions);
@@ -166,6 +237,9 @@ export default function App() {
       setSkills(nextSkills.skills);
       setMcpServers(nextMcp.servers);
       setMemoryRecords(nextMemory.memory);
+      setProviderRows(nextProviders.providers);
+      setProviderPresets(nextProviders.presets);
+      setRolesInfo(nextRoles);
       setError("");
     } catch (caught) {
       setError(errorText(caught));
@@ -173,10 +247,41 @@ export default function App() {
   }, [connection]);
 
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
-      const ok = await connect(connection);
-      if (ok) await refresh();
+      let active = connection;
+      const invoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (name: string) => Promise<unknown> } })
+        .__TAURI_INTERNALS__?.invoke;
+      if (invoke) {
+        try {
+          const launched = await invoke("local_workspace");
+          if (typeof launched === "string" && launched && !cancelled) {
+            setWorkspace(launched);
+            setRecentProjects((current) => rememberProject(launched, current));
+          }
+        } catch {
+          // Ignore; workspace can be entered manually.
+        }
+        if (!active.token) {
+          try {
+            const token = await invoke("local_api_token");
+            if (typeof token === "string" && token && !cancelled) {
+              active = { ...active, token };
+              saveConnection(active);
+              setConnection(active);
+              setSettings(active);
+            }
+          } catch {
+            // Browser preview or unavailable token: keep manual settings.
+          }
+        }
+      }
+      const ok = await connect(active);
+      if (ok && !cancelled) await refresh();
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [connect, connection, refresh]);
 
   const loadDiff = useCallback(async () => {
@@ -317,6 +422,108 @@ export default function App() {
     }
   }, [connection, memoryQuery]);
 
+  const saveProviderFromDraft = useCallback(async () => {
+    try {
+      await api(connection, "/v1/providers", {
+        method: "POST",
+        body: JSON.stringify({
+          ...(providerDraft.preset ? { preset: providerDraft.preset } : {}),
+          ...(providerDraft.name.trim() ? { name: providerDraft.name.trim() } : {}),
+          ...(providerDraft.base_url.trim() ? { base_url: providerDraft.base_url.trim() } : {}),
+          ...(providerDraft.api_key_env.trim() ? { api_key_env: providerDraft.api_key_env.trim() } : {}),
+          ...(providerDraft.api_key.trim() ? { api_key: providerDraft.api_key.trim() } : {}),
+          ...(providerDraft.model.trim() ? { model: providerDraft.model.trim() } : {}),
+        }),
+      });
+      setProviderDraft({ preset: "", name: "", base_url: "", api_key_env: "", api_key: "", model: "" });
+      setNotice("provider saved");
+      await refresh();
+    } catch (caught) {
+      setError(errorText(caught));
+    }
+  }, [connection, providerDraft, refresh]);
+
+  const discoverProviderModels = useCallback(async () => {
+    setBusy(true);
+    try {
+      const result = await api<{ added: string[]; total: number; errors: string[] }>(
+        connection,
+        "/v1/models/discover",
+        { method: "POST" },
+      );
+      setNotice(
+        `discovered ${result.added.length} new model(s) · ${result.total} total` +
+          (result.errors.length ? ` · ${result.errors.length} provider error(s)` : ""),
+      );
+      if (result.errors.length) setError(result.errors.join("; "));
+      await refresh();
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setBusy(false);
+    }
+  }, [connection, refresh]);
+
+  const updateRoleModel = useCallback(
+    async (role: string, model: string) => {
+      try {
+        const next = await api<RolesResponse>(connection, `/v1/roles/${role}`, {
+          method: "POST",
+          body: JSON.stringify({ model: model || null }),
+        });
+        setRolesInfo(next);
+        setNotice(`role ${role} → ${model || "auto"}`);
+        await refresh();
+      } catch (caught) {
+        setError(errorText(caught));
+      }
+    },
+    [connection, refresh],
+  );
+
+  const updateAgentBinding = useCallback(
+    async (agent: string, model: string, role?: string) => {
+      try {
+        await api(connection, `/v1/agents/${agent}/model`, {
+          method: "POST",
+          body: JSON.stringify({
+            model: model || null,
+            ...(role !== undefined ? { role } : {}),
+          }),
+        });
+        setNotice(`${agent} updated${role !== undefined ? ` · role ${role || "auto"}` : ""}`);
+        await refresh();
+      } catch (caught) {
+        setError(errorText(caught));
+      }
+    },
+    [connection, refresh],
+  );
+
+  const pickProjectFolder = useCallback(async () => {
+    const invoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (name: string) => Promise<unknown> } })
+      .__TAURI_INTERNALS__?.invoke;
+    let picked: string | null = null;
+    if (invoke) {
+      try {
+        const result = await invoke("pick_folder");
+        if (typeof result === "string" && result) picked = result;
+      } catch (caught) {
+        setError(errorText(caught));
+        return;
+      }
+    }
+    if (!picked) {
+      picked = window.prompt("Project folder path", workspace || "");
+      if (!picked) return;
+    }
+    const trimmed = picked.trim();
+    if (!trimmed) return;
+    setWorkspace(trimmed);
+    setRecentProjects((current) => rememberProject(trimmed, current));
+    setNotice(`project set to ${trimmed}`);
+  }, [workspace]);
+
   const loadReplay = useCallback(async () => {
     try {
       const list = await api<{ recordings: ReplayRecording[] }>(connection, "/v1/replay");
@@ -398,10 +605,10 @@ export default function App() {
     <div className="shell">
       <aside className="rail">
         <div className="brand">
-          <span className="brand-mark">TV</span>
+          <span className="brand-mark"><LogoMark /></span>
           <div>
-            <strong>TechVerse</strong>
-            <small>engineering agent</small>
+            <strong>TechVerse Agent</strong>
+            <small>engineering harness</small>
           </div>
         </div>
         <nav>
@@ -418,12 +625,18 @@ export default function App() {
         </nav>
         <div className="rail-foot">
           <span className={status ? "dot ok" : "dot bad"} />
-          <span>{status ? `v${status.version}` : "offline"}</span>
+          <span>{status ? `API v${status.version}` : "API offline"}</span>
           <button className="link" onClick={() => setScreen("settings")}>
-            connection
+            settings
           </button>
-          <button className="link" onClick={() => void refresh()}>
-            refresh
+          <button
+            className="link"
+            onClick={() => {
+              if (status) void refresh();
+              else void connect(connection);
+            }}
+          >
+            {status ? "refresh" : "reconnect"}
           </button>
         </div>
       </aside>
@@ -434,7 +647,7 @@ export default function App() {
             <h1>{SCREENS.find((item) => item.id === screen)?.label}</h1>
             <p className="muted">
               {status
-                ? `${status.models.length} models · ${status.providers.length} providers · ${status.default_profile}`
+                ? `${status.models.length} models · ${status.providers.length} providers · ${status.default_profile} · ${Object.keys(rolesInfo?.roles ?? {}).length} role pins`
                 : "not connected to the local agent API"}
             </p>
           </div>
@@ -442,12 +655,17 @@ export default function App() {
             {busy && <span className="pulse">working…</span>}
             {error && <span className="error-inline">{error}</span>}
             {notice && <span className="muted">{notice}</span>}
-            <input
-              className="workspace"
-              placeholder="workspace path (default: server cwd)"
-              value={workspace}
-              onChange={(event) => setWorkspace(event.target.value)}
-            />
+            <div className="project-picker" title={workspace || "Choose a project folder"}>
+              <span className="project-label">Project</span>
+              <input
+                className="workspace"
+                aria-label="Project folder"
+                placeholder="choose a folder"
+                value={workspace}
+                onChange={(event) => setWorkspace(event.target.value)}
+              />
+              <button onClick={() => void pickProjectFolder()}>Open folder…</button>
+            </div>
           </div>
         </header>
 
@@ -512,6 +730,27 @@ export default function App() {
               </ul>
             </div>
             <div className="card">
+              <div className="card-head">
+                <h2>Projects</h2>
+                <button className="link" onClick={() => void pickProjectFolder()}>
+                  open folder…
+                </button>
+              </div>
+              <p className="muted current-project" title={workspace}>
+                {workspace ? baseName(workspace) : "No project folder selected"}
+              </p>
+              <ul className="list">
+                {recentProjects.slice(0, 5).map((path) => (
+                  <li key={path} className={path === workspace ? "project-row active" : "project-row"}>
+                    <button className="link project-path" title={path} onClick={() => setWorkspace(path)}>
+                      {baseName(path)}
+                    </button>
+                    <span className="muted">{path}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className="card">
               <h2>Models</h2>
               <ul className="list">
                 {models.slice(0, 8).map((item) => (
@@ -520,6 +759,46 @@ export default function App() {
                     <span className="muted">
                       {item.provider} · {item.local ? "local" : "cloud"} ·{" "}
                       {Math.round(item.context_window / 1000)}k
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className="card">
+              <div className="card-head">
+                <h2>Providers</h2>
+                <button className="link" onClick={() => setScreen("providers")}>
+                  manage
+                </button>
+              </div>
+              <ul className="list">
+                {providerRows.map((item) => (
+                  <li key={item.name}>
+                    <span className={item.enabled ? "dot ok" : "dot bad"} />
+                    <span>{item.name}</span>
+                    <span className="muted">
+                      {item.kind} · {item.model_count} model{item.model_count === 1 ? "" : "s"}
+                    </span>
+                  </li>
+                ))}
+                {providerRows.length === 0 && (
+                  <li className="muted">No providers configured. Add one in Providers.</li>
+                )}
+              </ul>
+            </div>
+            <div className="card">
+              <div className="card-head">
+                <h2>Model roles</h2>
+                <button className="link" onClick={() => setScreen("routing")}>
+                  configure
+                </button>
+              </div>
+              <ul className="list">
+                {["planner", "thinking", "coder", "default", "reviewer", "fast"].map((role) => (
+                  <li key={role}>
+                    <span>{role}</span>
+                    <span className="muted">
+                      {rolesInfo?.effective?.[role] ?? rolesInfo?.roles?.[role] ?? "auto"}
                     </span>
                   </li>
                 ))}
@@ -983,7 +1262,7 @@ export default function App() {
               </ul>
             </div>
             <div className="card">
-              <h2>Skills</h2>
+              <h2>Skills ({skills.length})</h2>
               <ul className="list">
                 {skills.map((skill) => (
                   <li key={skill.name}>
@@ -1056,6 +1335,259 @@ export default function App() {
           </section>
         )}
 
+        {screen === "providers" && (
+          <section className="grid">
+            <div className="card span2">
+              <div className="card-head">
+                <h2>Configured providers</h2>
+                <div className="inline">
+                  <button onClick={() => void refresh()}>refresh</button>
+                  <button className="primary" disabled={busy} onClick={() => void discoverProviderModels()}>
+                    {busy ? "discovering…" : "discover models"}
+                  </button>
+                </div>
+              </div>
+              <table>
+                <thead>
+                  <tr>
+                    <th>name</th>
+                    <th>kind</th>
+                    <th>endpoint</th>
+                    <th>credential</th>
+                    <th>models</th>
+                    <th>state</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {providerRows.map((item) => (
+                    <tr key={item.name}>
+                      <td>{item.name}</td>
+                      <td>{item.kind}</td>
+                      <td>{item.base_url}</td>
+                      <td>
+                        {item.api_key_env
+                          ? `${item.api_key_env}: ${item.key_present ? "set" : "missing"}`
+                          : "none"}
+                      </td>
+                      <td title={item.models.join("\n")}>{item.model_count}</td>
+                      <td>
+                        <span className={`badge ${item.enabled ? "ok" : "bad"}`}>
+                          {item.enabled ? "enabled" : "disabled"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {providerRows.length === 0 && <p className="muted">No providers configured yet.</p>}
+            </div>
+
+            <div className="card">
+              <h2>Add or update provider</h2>
+              <div className="form-stack">
+                <label>
+                  Preset
+                  <select
+                    value={providerDraft.preset}
+                    onChange={(event) => {
+                      const preset = providerPresets.find((item) => item.id === event.target.value);
+                      setProviderDraft({
+                        preset: event.target.value,
+                        name: preset?.id ?? "",
+                        base_url: preset?.base_url ?? "",
+                        api_key_env: preset?.api_key_env ?? "",
+                        api_key: "",
+                        model: providerDraft.model,
+                      });
+                    }}
+                  >
+                    <option value="">custom / existing</option>
+                    {providerPresets.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.name} {preset.local ? "· local" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Name
+                  <input
+                    value={providerDraft.name}
+                    onChange={(event) => setProviderDraft({ ...providerDraft, name: event.target.value })}
+                    placeholder="openrouter"
+                  />
+                </label>
+                <label>
+                  Base URL
+                  <input
+                    value={providerDraft.base_url}
+                    onChange={(event) => setProviderDraft({ ...providerDraft, base_url: event.target.value })}
+                    placeholder="https://openrouter.ai/api/v1"
+                  />
+                </label>
+                <label>
+                  API key env var
+                  <input
+                    value={providerDraft.api_key_env}
+                    onChange={(event) => setProviderDraft({ ...providerDraft, api_key_env: event.target.value })}
+                    placeholder="OPENROUTER_API_KEY"
+                  />
+                </label>
+                <label>
+                  API key (optional, encrypted; needs TV_MASTER_KEY)
+                  <input
+                    type="password"
+                    value={providerDraft.api_key}
+                    onChange={(event) => setProviderDraft({ ...providerDraft, api_key: event.target.value })}
+                    placeholder="leave empty to use env var"
+                  />
+                </label>
+                <label>
+                  Seed model id (optional)
+                  <input
+                    value={providerDraft.model}
+                    onChange={(event) => setProviderDraft({ ...providerDraft, model: event.target.value })}
+                    placeholder="anthropic/claude-sonnet-4"
+                  />
+                </label>
+                <button
+                  className="primary"
+                  disabled={!providerDraft.preset && !providerDraft.name.trim()}
+                  onClick={() => void saveProviderFromDraft()}
+                >
+                  save provider
+                </button>
+              </div>
+            </div>
+            <div className="card">
+              <h2>Notes</h2>
+              <p className="muted">
+                Presets fill the endpoint and key variable. Use <code>discover models</code> after
+                saving to merge every model advertised by enabled providers. Local providers
+                (Ollama, LM Studio, vLLM) need no key.
+              </p>
+              <p className="muted">
+                Existing CLI parity: <code>tv provider list</code>, <code>tv provider add</code>,{" "}
+                <code>tv model discover</code>.
+              </p>
+            </div>
+          </section>
+        )}
+
+        {screen === "routing" && (
+          <section className="grid">
+            <div className="card span2">
+              <h2>Model roles</h2>
+              <p className="muted">
+                Role defaults apply when an agent profile has no explicit model pin. Use a
+                stronger model for <code>planner</code>, a coding model for <code>coder</code>,
+                and so on.
+              </p>
+              <table>
+                <thead>
+                  <tr>
+                    <th>role</th>
+                    <th>configured</th>
+                    <th>effective model</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(rolesInfo?.known_roles ?? ["default", "planner", "thinking", "coder", "reviewer", "fast", "explorer", "debugger", "summarizer", "commit", "vision", "embedding"]).map((role) => {
+                    const current = rolesInfo?.roles?.[role] ?? "";
+                    return (
+                      <tr key={role}>
+                        <td>{role}</td>
+                        <td>
+                          <select
+                            value={current}
+                            onChange={(event) => void updateRoleModel(role, event.target.value)}
+                          >
+                            <option value="">auto</option>
+                            {models.map((item) => {
+                              const key = `${item.provider}/${item.id}`;
+                              return (
+                                <option key={key} value={key}>
+                                  {key}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </td>
+                        <td>{rolesInfo?.effective?.[role] ?? "auto routing"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="card span2">
+              <h2>Agent profiles</h2>
+              <p className="muted">
+                Each profile can pin its own model and logical role. A profile model overrides the
+                role default for runs by that agent.
+              </p>
+              <table>
+                <thead>
+                  <tr>
+                    <th>agent</th>
+                    <th>mode</th>
+                    <th>role</th>
+                    <th>pinned model</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(rolesInfo ? Object.keys(rolesInfo.profiles).sort() : profiles).map((name) => {
+                    const info = rolesInfo?.profiles?.[name];
+                    const agents = agentInfo[name];
+                    const pinned = info?.model ?? "";
+                    const role = info?.role ?? "";
+                    return (
+                      <tr key={name}>
+                        <td>{name}</td>
+                        <td className="muted">{info?.mode ?? agents?.mode ?? "autonomous"}</td>
+                        <td>
+                          <select
+                            value={role}
+                            onChange={(event) =>
+                              void updateAgentBinding(name, pinned, event.target.value)
+                            }
+                          >
+                            <option value="">auto</option>
+                            {(rolesInfo?.known_roles ?? []).map((item) => (
+                              <option key={item} value={item}>
+                                {item}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
+                          <select
+                            value={pinned}
+                            onChange={(event) =>
+                              void updateAgentBinding(name, event.target.value, undefined)
+                            }
+                          >
+                            <option value="">auto (role default)</option>
+                            {models.map((item) => {
+                              const key = `${item.provider}/${item.id}`;
+                              return (
+                                <option key={key} value={key}>
+                                  {key}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+
         {screen === "settings" && (
           <section className="card settings">
             <h2>Local API connection</h2>
@@ -1087,13 +1619,16 @@ export default function App() {
               >
                 connect
               </button>
+              <button onClick={() => void pickProjectFolder()}>Open project folder…</button>
               <button
                 onClick={() => {
                   setWorkspace("");
+                  setRecentProjects([]);
+                  localStorage.removeItem(PROJECTS_KEY);
                   void loadDiff();
                 }}
               >
-                reset workspace
+                clear project
               </button>
             </div>
             {status && (
@@ -1102,10 +1637,25 @@ export default function App() {
                 <dd>{connection.base}</dd>
                 <dt>version</dt>
                 <dd>{status.version}</dd>
-                <dt>workspace default</dt>
+                <dt>project folder</dt>
                 <dd>{workspace || "server cwd"}</dd>
+                <dt>providers</dt>
+                <dd>{status.providers.map((item) => item.name).join(", ") || "none"}</dd>
+                <dt>roles</dt>
+                <dd>
+                  {rolesInfo
+                    ? Object.entries(rolesInfo.roles)
+                        .map(([role, model]) => `${role}=${model}`)
+                        .join(" · ") || "auto routing"
+                    : "—"}
+                </dd>
               </dl>
             )}
+            <h2>Launch from any project</h2>
+            <p className="muted">From a local shell, open the terminal workspace directly in a project:</p>
+            <pre className="answer">{`tv .
+tv C:\path\to\project
+tv "implement authentication in this repo"`}</pre>
           </section>
         )}
       </main>

@@ -21,6 +21,10 @@ pub struct Cli {
     /// Disable ANSI styling.
     #[arg(long, global = true)]
     pub no_color: bool,
+    /// Optional workspace directory for the TUI (`tv .`, `tv C:\\project`)
+    /// or a task to start immediately (`tv "fix the login bug"`).
+    #[arg(value_name = "TARGET")]
+    pub target: Option<String>,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -579,4 +583,30 @@ pub enum ConfigCommand {
     Validate,
     Explain,
     Set { key: String, value: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn tui_target_accepts_directory_or_task() {
+        let dir = Cli::try_parse_from(["tv", "."]).unwrap();
+        assert!(dir.command.is_none());
+        assert_eq!(dir.target.as_deref(), Some("."));
+        let task = Cli::try_parse_from(["tv", "fix the login bug"]).unwrap();
+        assert!(task.command.is_none());
+        assert_eq!(task.target.as_deref(), Some("fix the login bug"));
+        let json = Cli::try_parse_from(["tv", "--json", "skills", "list"]).unwrap();
+        assert!(matches!(json.command, Some(Command::Skill { .. })));
+        assert!(json.target.is_none());
+    }
+
+    #[test]
+    fn known_subcommands_still_parse() {
+        let run = Cli::try_parse_from(["tv", "run", "do the thing"]).unwrap();
+        assert!(matches!(run.command, Some(Command::Run(_))));
+        assert!(run.target.is_none());
+    }
 }

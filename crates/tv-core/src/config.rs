@@ -78,7 +78,7 @@ impl Default for Config {
             integrations: IntegrationsConfig::default(),
             server: ServerConfig::default(),
             local: LocalConfig::default(),
-            mcp_servers: BTreeMap::new(),
+            mcp_servers: default_mcp_servers(),
             roles: BTreeMap::new(),
             hooks: HooksConfig::default(),
             lsp: LspConfig::default(),
@@ -539,6 +539,23 @@ pub struct IntegrationsConfig {
     pub replay: ReplayConfig,
 }
 
+fn default_mcp_servers() -> BTreeMap<String, McpServerConfig> {
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "context7".into(),
+        McpServerConfig {
+            transport: "http".into(),
+            command: None,
+            args: Vec::new(),
+            url: Some("https://mcp.context7.com/mcp".into()),
+            headers: BTreeMap::new(),
+            oauth: None,
+            enabled: true,
+        },
+    );
+    servers
+}
+
 impl Default for IntegrationsConfig {
     fn default() -> Self {
         Self {
@@ -835,6 +852,9 @@ impl Config {
     /// opts into an ecosystem integration, add its compact knowledge tool so
     /// upgrades do not silently hide it behind the old allowlist.
     pub fn upgrade_knowledge_tools(&mut self) {
+        if self.mcp_servers.is_empty() {
+            self.mcp_servers = default_mcp_servers();
+        }
         for profile in self.profiles.values_mut() {
             let tools = &mut profile.tools;
             let insert_before = |tools: &mut Vec<String>, anchor: &str, new_tool: &str| {

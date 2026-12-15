@@ -103,5 +103,9 @@ fn init_config_and_memory_work_without_network() {
     );
     let list = tv(&home, &["--json", "skill", "list"]);
     let skills: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
-    assert_eq!(skills.as_array().unwrap().len(), 1);
+    assert!(skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|skill| skill["name"] == "rust-verification"));
 }

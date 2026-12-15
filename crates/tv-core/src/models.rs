@@ -561,6 +561,7 @@ pub enum AgentRole {
     Planner,
     Coder,
     Reviewer,
+    Thinking,
     Fast,
     Explorer,
     Debugger,
@@ -577,6 +578,7 @@ impl AgentRole {
             AgentRole::Planner => "planner",
             AgentRole::Coder => "coder",
             AgentRole::Reviewer => "reviewer",
+            AgentRole::Thinking => "thinking",
             AgentRole::Fast => "fast",
             AgentRole::Explorer => "explorer",
             AgentRole::Debugger => "debugger",
@@ -592,6 +594,7 @@ impl AgentRole {
             "planner" => AgentRole::Planner,
             "coder" => AgentRole::Coder,
             "reviewer" => AgentRole::Reviewer,
+            "thinking" | "reasoning" | "think" => AgentRole::Thinking,
             "fast" => AgentRole::Fast,
             "explorer" => AgentRole::Explorer,
             "debugger" => AgentRole::Debugger,
@@ -606,7 +609,7 @@ impl AgentRole {
     pub fn profile(self) -> &'static str {
         match self {
             AgentRole::Default | AgentRole::Coder => "engineer",
-            AgentRole::Planner => "architect",
+            AgentRole::Planner | AgentRole::Thinking => "architect",
             AgentRole::Reviewer => "reviewer",
             AgentRole::Fast => "fast",
             AgentRole::Explorer => "explorer",

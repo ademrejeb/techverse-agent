@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use tv_core::config::Config;
 use tv_core::models::{
-    AgentMode, ContextReport, Plan, RiskLevel, Role, RunReport, SessionState, Usage,
+    AgentMode, AgentRole, ContextReport, Plan, RiskLevel, Role, RunReport, SessionState, Usage,
 };
 use tv_core::{Paths, StreamEvent, TvError, TvResult};
 use tv_memory::MemoryStore;
@@ -42,6 +42,11 @@ const PALETTE_ACTIONS: &[(&str, &str)] = &[
     ("Checkpoints", "/checkpoints"),
     ("Undo file changes", "/undo"),
     ("Models", "/models"),
+    ("Providers", "/providers"),
+    ("Agents and profiles", "/agents"),
+    ("Model roles", "/roles"),
+    ("Skills", "/skills"),
+    ("MCP servers", "/mcp"),
     ("Tools", "/tools"),
     ("Clear transcript", "/clear"),
     ("Export transcript", "/export"),
@@ -101,6 +106,11 @@ struct Palette {
 }
 
 struct ChatApp {
+    config: Config,
+    config_path: PathBuf,
+    reload_runtime: bool,
+    skills: Vec<(String, String)>,
+    mcp_status: Vec<(String, String)>,
     messages: Vec<ChatMessage>,
     input: String,
     cursor: usize,
@@ -144,13 +154,18 @@ struct ChatApp {
 }
 
 impl ChatApp {
-    fn new(config: &Config, paths: Paths, workspace: PathBuf) -> Self {
+    fn new(config: &Config, config_path: PathBuf, paths: Paths, workspace: PathBuf) -> Self {
         let models = config
             .models
             .iter()
             .map(|model| format!("{}/{}", model.provider, model.id))
             .collect();
         let mut app = Self {
+            config: config.clone(),
+            config_path,
+            reload_runtime: false,
+            skills: Vec::new(),
+            mcp_status: Vec::new(),
             messages: Vec::new(),
             input: String::new(),
             cursor: 0,
@@ -203,7 +218,23 @@ impl ChatApp {
     fn refresh_runtime(&mut self, runtime: &AgentRuntime) {
         self.models = runtime.models().iter().map(|model| model.key()).collect();
         self.tools = runtime.tool_names();
+        self.skills = runtime.skill_catalog();
+        self.mcp_status = runtime.mcp_status().to_vec();
         self.refresh_workspace_state();
+    }
+
+    fn reload_config(&mut self) -> Result<(), String> {
+        let config = Config::load_workspace(&self.config_path, &self.workspace)
+            .map_err(|error| error.to_string())?;
+        self.config = config;
+        Ok(())
+    }
+
+    fn model_key_exists(&self, key: &str) -> bool {
+        self.config.models.iter().any(|model| {
+            format!("{}/{}", model.provider, model.id).eq_ignore_ascii_case(key)
+                || model.id.eq_ignore_ascii_case(key)
+        })
     }
 
     fn refresh_workspace_state(&mut self) {
@@ -306,12 +337,14 @@ impl ChatApp {
                 self.system("New session. The next task starts a fresh conversation.");
             }
             "/status" => self.system(format!(
-                "profile={}  model={}  session={}  workspace={}  tools={}  status={}",
+                "profile={}  model={}  session={}  workspace={}  tools={}  skills={}  mcp={}  status={}",
                 self.profile,
                 self.selected_model.as_deref().unwrap_or("auto"),
                 self.session.as_deref().unwrap_or("new"),
                 self.workspace.display(),
                 self.tools.len(),
+                self.skills.len(),
+                self.config.mcp_servers.len(),
                 self.status
             )),
             "/models" => {
@@ -357,6 +390,191 @@ impl ChatApp {
                             self.system(format!("Pinned model: {model}"));
                         }
                         None => self.system(format!("Unknown model `{arg}`. Use /models.")),
+                    }
+                }
+            }
+            "/providers" => {
+                let mut lines = vec![format!("Providers ({})", self.config.providers.len())];
+                for (name, provider) in &self.config.providers {
+                    let models = self
+                        .config
+                        .models
+                        .iter()
+                        .filter(|model| model.provider == *name)
+                        .count();
+                    let key = provider
+                        .api_key_env
+                        .as_deref()
+                        .map(|env| {
+                            if std::env::var(env).map(|v| !v.trim().is_empty()).unwrap_or(false) {
+                                format!("key:{env}=set")
+                            } else {
+                                format!("key:{env}=missing")
+                            }
+                        })
+                        .unwrap_or_else(|| "key:none".into());
+                    lines.push(format!(
+                        "  {}  kind={}  enabled={}  models={}  {}  {}",
+                        name,
+                        format!("{:?}", provider.kind).to_ascii_lowercase(),
+                        provider.enabled,
+                        models,
+                        key,
+                        provider.base_url
+                    ));
+                }
+                lines.push("Add with `tv provider add <preset>`; discover models with `tv model discover`.".into());
+                self.system(lines.join("\n"));
+            }
+            "/agents" => {
+                let mut lines = vec![format!("Agent profiles ({})", self.config.profiles.len())];
+                for (name, profile) in &self.config.profiles {
+                    let role = profile.role.as_deref().unwrap_or("auto");
+                    let model = profile.model.as_deref().unwrap_or("auto");
+                    lines.push(format!(
+                        "  {:<12} mode={:<12} role={:<10} model={}",
+                        name,
+                        profile.mode.label(),
+                        role,
+                        model
+                    ));
+                }
+                lines.push("Use /profile <name> to switch; /agent-model <profile> <key|auto> to pin.".into());
+                self.system(lines.join("\n"));
+            }
+            "/roles" => {
+                let mut lines = vec!["Model roles (fallback when an agent has no model pin):".to_string()];
+                for role in [
+                    AgentRole::Default,
+                    AgentRole::Planner,
+                    AgentRole::Coder,
+                    AgentRole::Reviewer,
+                    AgentRole::Thinking,
+                    AgentRole::Fast,
+                    AgentRole::Explorer,
+                    AgentRole::Debugger,
+                    AgentRole::Summarizer,
+                    AgentRole::Commit,
+                    AgentRole::Vision,
+                ] {
+                    let model = self.config.role_model(role).unwrap_or("auto");
+                    lines.push(format!("  {:<12} {}", role.label(), model));
+                }
+                lines.push("Use /role <role> <model-key|auto>.".into());
+                self.system(lines.join("\n"));
+            }
+            "/skills" => {
+                if self.skills.is_empty() {
+                    self.system("No skills discovered. Add SKILL.md folders under ~/.techverse skills, .agent/skills or skills/.");
+                } else {
+                    let mut lines = vec![format!("Skills ({})", self.skills.len())];
+                    for (name, description) in &self.skills {
+                        lines.push(format!(
+                            "  {:<18} {}",
+                            name,
+                            tv_core::util::truncate_chars(description, 64)
+                        ));
+                    }
+                    self.system(lines.join("\n"));
+                }
+            }
+            "/mcp" => {
+                let mut lines = vec![format!("MCP servers ({})", self.config.mcp_servers.len())];
+                for (name, server) in &self.config.mcp_servers {
+                    let status = self
+                        .mcp_status
+                        .iter()
+                        .find(|(server_name, _)| server_name == name)
+                        .map(|(_, status)| status.as_str())
+                        .unwrap_or(if server.enabled { "not connected" } else { "disabled" });
+                    lines.push(format!(
+                        "  {:<14} {:<5} enabled={} {} — {}",
+                        name,
+                        server.transport,
+                        server.enabled,
+                        server
+                            .url
+                            .as_deref()
+                            .or(server.command.as_deref())
+                            .unwrap_or("-"),
+                        status
+                    ));
+                }
+                self.system(lines.join("\n"));
+            }
+            "/profile" | "/agent" => {
+                if arg.is_empty() {
+                    self.system(format!(
+                        "Active profile: {}. Use /profile <name>; /agents lists profiles.",
+                        self.profile
+                    ));
+                } else if self.config.profiles.contains_key(arg) {
+                    self.profile = arg.to_string();
+                    self.reload_runtime = true;
+                    self.system(format!("Switched agent profile to {arg}."));
+                } else {
+                    self.system(format!("Unknown profile `{arg}`. Use /agents."));
+                }
+            }
+            "/agent-model" => {
+                let mut parts = arg.split_whitespace();
+                let profile_name = parts.next().unwrap_or("");
+                let wanted = parts.next().unwrap_or("");
+                if profile_name.is_empty() || wanted.is_empty() {
+                    self.system("Use /agent-model <profile> <model-key|auto>.");
+                } else if wanted != "auto" && !self.model_key_exists(wanted) {
+                    self.system(format!("Unknown model `{wanted}`. Use /models."));
+                } else {
+                    if let Some(profile) = self.config.profiles.get_mut(profile_name) {
+                        profile.model = if wanted == "auto" {
+                            None
+                        } else {
+                            Some(wanted.to_string())
+                        };
+                        match self.config.save(&self.config_path) {
+                            Ok(()) => {
+                                self.reload_runtime = true;
+                                self.system(format!(
+                                    "Profile `{profile_name}` model set to `{wanted}` (saved)."
+                                ));
+                            }
+                            Err(error) => {
+                                self.system(format!("Could not save config: {error}"));
+                            }
+                        }
+                    } else {
+                        self.system(format!("Unknown profile `{profile_name}`. Use /agents."));
+                    }
+                }
+            }
+            "/role" => {
+                let mut parts = arg.splitn(2, char::is_whitespace);
+                let role_name = parts.next().unwrap_or("").trim();
+                let wanted = parts.next().unwrap_or("").trim();
+                if role_name.is_empty() || wanted.is_empty() {
+                    self.system("Use /role <role> <model-key|auto>.");
+                } else if AgentRole::parse(role_name).is_none() {
+                    self.system(format!("Unknown role `{role_name}`. Use /roles."));
+                } else if wanted != "auto" && !self.model_key_exists(wanted) {
+                    self.system(format!("Unknown model `{wanted}`. Use /models."));
+                } else {
+                    if wanted == "auto" {
+                        self.config.roles.remove(role_name);
+                    } else {
+                        self.config
+                            .roles
+                            .insert(role_name.to_string(), wanted.to_string());
+                    }
+                    match self.config.validate().and_then(|_| self.config.save(&self.config_path)) {
+                        Ok(()) => {
+                            self.reload_runtime = true;
+                            self.system(format!(
+                                "Role `{role_name}` model set to `{wanted}` (saved)."
+                            ));
+                        }
+                        Err(error) => {
+                            self.system(format!("Could not save role model: {error}"));
+                        }
                     }
                 }
             }
@@ -1031,7 +1249,13 @@ impl ChatApp {
     }
 }
 
-pub async fn run(config: Config, paths: Paths, workspace: PathBuf) -> TvResult<()> {
+pub async fn run(
+    config: Config,
+    config_path: PathBuf,
+    paths: Paths,
+    workspace: PathBuf,
+    initial_task: Option<String>,
+) -> TvResult<()> {
     if !io::stdout().is_terminal() {
         return Err(TvError::Config(
             "the TUI requires an interactive terminal".into(),
@@ -1039,23 +1263,36 @@ pub async fn run(config: Config, paths: Paths, workspace: PathBuf) -> TvResult<(
     }
     let (approval_tx, approval_rx) = mpsc::unbounded_channel();
     let approver = Arc::new(TuiApprover { tx: approval_tx });
-    let runtime = AgentRuntime::new(RuntimeOptions {
+    let mut runtime = AgentRuntime::new(RuntimeOptions {
         config: config.clone(),
         paths: paths.clone(),
         workspace: workspace.clone(),
         profile: config.default_profile.clone(),
-        approver,
+        approver: approver.clone(),
     })
     .await?;
 
-    let mut app = ChatApp::new(&config, paths.clone(), workspace);
+    let mut app = ChatApp::new(&config, config_path, paths.clone(), workspace.clone());
     app.refresh_runtime(&runtime);
+    if let Some(task) = initial_task.filter(|task| !task.trim().is_empty()) {
+        app.user(task.clone());
+        app.pending_task = Some(task);
+    }
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    let result = event_loop(&mut terminal, &mut app, &runtime, approval_rx).await;
+    let result = event_loop(
+        &mut terminal,
+        &mut app,
+        &mut runtime,
+        &approver,
+        &paths,
+        &workspace,
+        approval_rx,
+    )
+    .await;
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -1065,7 +1302,10 @@ pub async fn run(config: Config, paths: Paths, workspace: PathBuf) -> TvResult<(
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut ChatApp,
-    runtime: &AgentRuntime,
+    runtime: &mut AgentRuntime,
+    approver: &Arc<TuiApprover>,
+    paths: &Paths,
+    workspace: &Path,
     mut approvals: mpsc::UnboundedReceiver<ApprovalEnvelope>,
 ) -> TvResult<()> {
     loop {
@@ -1080,11 +1320,38 @@ async fn event_loop(
             return Ok(());
         }
         if let Some(command) = app.pending_command.take() {
-            app.execute_command(runtime, &command).await;
+            app.execute_command(&*runtime, &command).await;
+            if app.reload_runtime {
+                app.reload_runtime = false;
+                if let Err(error) = app.reload_config() {
+                    app.system(format!("Could not reload config: {error}"));
+                }
+                match AgentRuntime::new(RuntimeOptions {
+                    config: app.config.clone(),
+                    paths: paths.clone(),
+                    workspace: workspace.to_path_buf(),
+                    profile: app.profile.clone(),
+                    approver: approver.clone(),
+                })
+                .await
+                {
+                    Ok(next) => {
+                        *runtime = next;
+                        app.refresh_runtime(&*runtime);
+                        app.system(format!(
+                            "Runtime reloaded: profile={} · skills={} · tools={}",
+                            app.profile,
+                            app.skills.len(),
+                            app.tools.len()
+                        ));
+                    }
+                    Err(error) => app.system(format!("Runtime reload failed: {error}")),
+                }
+            }
             continue;
         }
         if let Some(task) = app.pending_task.take() {
-            run_task(terminal, app, runtime, &mut approvals, task).await?;
+            run_task(terminal, app, &*runtime, &mut approvals, task).await?;
             continue;
         }
         if let Ok(envelope) = approvals.try_recv() {
@@ -1370,6 +1637,19 @@ fn draw_inspector(frame: &mut Frame<'_>, area: Rect, app: &ChatApp) {
             Style::default().fg(Color::Gray),
         )));
     }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "KNOWLEDGE",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(format!(
+        "  {} skills · {} mcp · {} providers",
+        app.skills.len(),
+        app.config.mcp_servers.len(),
+        app.config.providers.len()
+    )));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "TOOLS",
@@ -1843,7 +2123,7 @@ fn draw_palette(frame: &mut Frame<'_>, area: Rect, app: &ChatApp, palette: &Pale
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     let width = area.width.min(82);
-    let height = area.height.min(26);
+    let height = area.height.min(34);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -1876,6 +2156,14 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from("/status        model, profile, workspace, session"),
         Line::from("/models        list models"),
         Line::from("/model <n|key|auto>  pin a model for the next task"),
+        Line::from("/providers     list configured providers and models"),
+        Line::from("/agents        list profiles, modes and model pins"),
+        Line::from("/profile <name> switch the active agent profile"),
+        Line::from("/agent-model <profile> <key|auto>  pin a profile model"),
+        Line::from("/roles         list model roles (planner, coder, reviewer…)"),
+        Line::from("/role <role> <key|auto>  set a role model"),
+        Line::from("/skills        list discovered SKILL.md skills"),
+        Line::from("/mcp           list MCP servers and connection status"),
         Line::from("/plan, /build  next task read-only or write mode"),
         Line::from("/tasks         durable plans and tasks"),
         Line::from("/context       context allocation of the last run"),
@@ -1995,7 +2283,12 @@ mod tests {
             sessions: home.join("sessions"),
             recordings: home.join("recordings"),
         };
-        let mut app = ChatApp::new(&Config::default(), paths, PathBuf::from("."));
+        let mut app = ChatApp::new(
+            &Config::default(),
+            paths.config.clone(),
+            paths,
+            PathBuf::from("."),
+        );
         app.user("fix the parser");
         app.assistant("## Plan\n- inspect\n- patch\n\n```rust\nfn main() {}\n```");
         app.tool_result("✓ read_file\nsrc/main.rs", true);
