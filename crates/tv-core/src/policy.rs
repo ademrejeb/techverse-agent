@@ -85,6 +85,14 @@ impl WorkspacePolicy {
     }
 
     pub fn check_command(&self, program: &str, args: &[String]) -> TvResult<RiskLevel> {
+        let mut components = Path::new(program).components();
+        let bare_name =
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+        if !bare_name {
+            return Err(TvError::Policy(format!(
+                "command must be a bare executable name, not a path: `{program}`"
+            )));
+        }
         let name = Path::new(program)
             .file_stem()
             .and_then(|value| value.to_str())
@@ -256,5 +264,17 @@ mod tests {
             classify_command("git", &["status".into()]),
             RiskLevel::Normal
         );
+    }
+
+    #[test]
+    fn command_paths_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut policy = WorkspacePolicy::new(temp.path(), PermissionLevel::WorkspaceWrite);
+        policy.allowed_commands = vec!["cargo".into(), "node".into()];
+        assert!(policy.check_command("cargo", &[]).is_ok());
+        assert!(policy.check_command("./cargo", &[]).is_err());
+        assert!(policy.check_command("../cargo", &[]).is_err());
+        assert!(policy.check_command("/usr/bin/node", &[]).is_err());
+        assert!(policy.check_command(r"C:\tmp\cargo.exe", &[]).is_err());
     }
 }

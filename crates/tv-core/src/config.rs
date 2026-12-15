@@ -295,6 +295,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
         name,
         "write_file"
             | "edit_file"
+            | "edit_lines"
             | "apply_patch"
             | "move_file"
             | "delete_file"
