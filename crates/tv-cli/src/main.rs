@@ -255,16 +255,27 @@ async fn execute(cli: Cli) -> TvResult<i32> {
             replay_command(command, &config_path, &paths, json).await
         }
         Some(Command::Config { command }) => config_command(command, &config_path, &cwd, json),
+        Some(Command::Trust { path }) => {
+            let folder = path.unwrap_or(cwd);
+            let folder = folder.canonicalize().map_err(|error| {
+                TvError::Config(format!("cannot open {}: {error}", folder.display()))
+            })?;
+            let mut config = load_global(&config_path)?;
+            if !config.is_trusted(&folder) {
+                config.security.trusted_workspaces.push(folder.clone());
+                config.save(&config_path)?;
+            }
+            println!(
+                "trusted {}: its .tv.toml and plugins can now run commands",
+                folder.display()
+            );
+            Ok(0)
+        }
         Some(Command::Serve { allow_writes }) => {
-            let config = load_merged(&config_path, &cwd)?;
-            tv_server::serve(
-                config,
-                config_path.clone(),
-                paths,
-                Arc::new(AutoApprover { allow: true }),
-                allow_writes,
-            )
-            .await?;
+            // Each run applies its own folder's settings, and the server saves
+            // this config back, so start from the global one alone.
+            let config = load_global(&config_path)?;
+            tv_server::serve(config, config_path.clone(), paths, allow_writes).await?;
             Ok(0)
         }
         Some(Command::Eval { suite }) => {

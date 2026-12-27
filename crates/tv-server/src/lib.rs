@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,7 +43,6 @@ pub struct ServerState {
     pub config: Arc<tokio::sync::RwLock<Config>>,
     pub config_path: PathBuf,
     pub paths: Paths,
-    pub approver: Arc<dyn Approver>,
     pub token: Option<String>,
     pub allow_writes: bool,
     pub approvals: ApprovalBroker,
@@ -95,6 +95,8 @@ impl ApprovalBroker {
             .lock()
             .await
             .iter()
+            // A cancelled run leaves its request behind with nobody waiting.
+            .filter(|(_, pending)| !pending.reply.is_closed())
             .map(|(id, pending)| ApprovalView {
                 id: id.clone(),
                 request: pending.request.clone(),
@@ -134,9 +136,14 @@ pub async fn serve(
     config: Config,
     config_path: PathBuf,
     paths: Paths,
-    approver: Arc<dyn Approver>,
     allow_writes: bool,
 ) -> TvResult<()> {
+    if !is_local_host(&config.server.bind) && config.server.allowed_hosts.is_empty() {
+        return Err(TvError::Config(format!(
+            "server.bind = `{}` opens the API to your network. Use 127.0.0.1, or list who may connect in server.allowed_hosts",
+            config.server.bind
+        )));
+    }
     let token = config
         .server
         .token_env
@@ -163,6 +170,11 @@ pub async fn serve(
             println!("generated local API token at {}", token_path.display());
             Some(generated)
         });
+    if token.as_deref().is_some_and(|token| token.len() < 24) {
+        return Err(TvError::Config(
+            "the server token is too short; use at least 24 random characters".into(),
+        ));
+    }
     if let Ok(store) = MemoryStore::open(&paths.database) {
         let _ = store.recover_interrupted_sessions(300);
     }
@@ -170,7 +182,6 @@ pub async fn serve(
         config: Arc::new(tokio::sync::RwLock::new(config.clone())),
         config_path,
         paths: paths.clone(),
-        approver,
         token,
         allow_writes,
         approvals: ApprovalBroker::default(),
@@ -221,6 +232,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/v1/run/stream", post(run_stream))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .layer(middleware::from_fn(rate_limit))
+        .layer(middleware::from_fn_with_state(state.clone(), host_guard))
         .layer(cors_layer())
         .with_state(state)
 }
@@ -267,6 +279,69 @@ async fn rate_limit(request: axum::extract::Request, next: Next) -> Response {
     }
 }
 
+fn is_local_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// Host name without its port, keeping IPv6 brackets.
+fn host_name(value: &str) -> &str {
+    if value.starts_with('[') {
+        return value.split_inclusive(']').next().unwrap_or(value);
+    }
+    value.split(':').next().unwrap_or(value)
+}
+
+/// This API runs commands, so by default only this computer may talk to it. A
+/// tunnel or a web page using DNS rebinding arrives on loopback too: the first
+/// adds forwarding headers, the second carries its own host name.
+async fn host_guard(
+    State(state): State<ServerState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let forwarded = ["x-forwarded-for", "x-forwarded-host", "forwarded"]
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(host_name)
+        .unwrap_or("");
+    if is_local_host(host) && !forwarded {
+        return next.run(request).await;
+    }
+    let allowed = state
+        .config
+        .read()
+        .await
+        .server
+        .allowed_hosts
+        .iter()
+        .any(|item| item.eq_ignore_ascii_case(host));
+    let path = request.uri().path();
+    let changes_settings =
+        request.method() == Method::POST && !matches!(path, "/v1/run" | "/v1/run/stream");
+    let error = if !allowed {
+        "this API only answers requests from its own computer"
+    } else if changes_settings && !state.allow_writes {
+        "settings can only be changed from the computer running the API"
+    } else {
+        return next.run(request).await;
+    };
+    (StatusCode::FORBIDDEN, Json(json!({"error": error}))).into_response()
+}
+
+/// Compare without stopping at the first difference.
+fn same_token(supplied: &str, expected: &str) -> bool {
+    supplied.len() == expected.len()
+        && supplied
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0, |diff, (left, right)| diff | (left ^ right))
+            == 0
+}
+
 async fn auth(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -292,7 +367,7 @@ async fn auth(
                 .get("x-tv-token")
                 .and_then(|value| value.to_str().ok())
         });
-    if supplied == Some(expected) {
+    if supplied.is_some_and(|supplied| same_token(supplied, expected)) {
         next.run(request).await
     } else {
         (
@@ -343,14 +418,12 @@ fn cors_layer() -> CorsLayer {
         ])
 }
 
-async fn health(State(state): State<ServerState>) -> Json<serde_json::Value> {
-    let config = state.config.read().await;
+// Answers without a token, so it says nothing about this computer.
+async fn health() -> Json<serde_json::Value> {
     Json(json!({
         "ok": true,
         "name": "techverse-agent",
         "version": tv_core::VERSION,
-        "workspace_default": std::env::current_dir().ok(),
-        "server": {"bind": config.server.bind, "port": config.server.port},
     }))
 }
 
@@ -361,6 +434,7 @@ async fn status(State(state): State<ServerState>) -> Json<serde_json::Value> {
     Json(json!({
         "version": tv_core::VERSION,
         "default_profile": config.default_profile,
+        "allow_writes": state.allow_writes,
         "providers": config.providers.iter().map(|(name, provider)| json!({
             "name": name,
             "kind": provider.kind,
@@ -418,7 +492,8 @@ async fn diff(Query(query): Query<ListQuery>) -> Response {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut command = tokio::process::Command::new("git");
-    command.arg("diff");
+    command.args(["-c", "core.fsmonitor=false", "diff"]);
+    command.args(["--no-ext-diff", "--no-textconv"]);
     if let Some(base) = query
         .query
         .as_deref()
@@ -1116,7 +1191,11 @@ async fn delegate(State(state): State<ServerState>, Json(body): Json<SubagentReq
     }
     let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let config = state.config.read().await.clone();
-    let factory = SubagentFactory::new(config, state.paths, workspace, state.approver);
+    let approver = Arc::new(ApiApprover::new(
+        state.approvals.clone(),
+        Duration::from_secs(600),
+    ));
+    let factory = SubagentFactory::new(config, state.paths, workspace, approver);
     match factory.run(body).await {
         Ok(result) => Json(result).into_response(),
         Err(error) => ApiError(error).into_response(),
@@ -1130,6 +1209,8 @@ pub struct RunRequest {
     pub profile: Option<String>,
     #[serde(default)]
     pub mode: Option<AgentMode>,
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub workspace: Option<PathBuf>,
     #[serde(default)]
@@ -1147,7 +1228,7 @@ pub struct RunRequest {
 }
 
 async fn run(State(state): State<ServerState>, Json(body): Json<RunRequest>) -> Response {
-    match execute_run(state, body).await {
+    match execute_run(state, body, None, None).await {
         Ok(report) => Json(report).into_response(),
         Err(error) => ApiError(error).into_response(),
     }
@@ -1157,14 +1238,26 @@ async fn run_stream(State(state): State<ServerState>, Json(body): Json<RunReques
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
     let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
     tokio::spawn(async move {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
         let task =
-            tokio::spawn(async move { execute_run_with_sink(state, body, Some(event_tx)).await });
-        while let Some(event) = event_rx.recv().await {
+            tokio::spawn(async move { execute_run(state, body, Some(event_tx), Some(flag)).await });
+        loop {
+            let event = tokio::select! {
+                event = event_rx.recv() => event,
+                // The client pressed Cancel or went away: stop working.
+                _ = sse_tx.closed() => {
+                    cancel.store(true, Ordering::SeqCst);
+                    break;
+                }
+            };
+            let Some(event) = event else { break };
             let payload = serde_json::to_string(&event).unwrap_or_default();
             if sse_tx
                 .send(Ok(Event::default().event("stream").data(payload)))
                 .is_err()
             {
+                cancel.store(true, Ordering::SeqCst);
                 break;
             }
         }
@@ -1189,21 +1282,18 @@ async fn run_stream(State(state): State<ServerState>, Json(body): Json<RunReques
         .into_response()
 }
 
-async fn execute_run(state: ServerState, body: RunRequest) -> TvResult<RunReport> {
-    execute_run_with_sink(state, body, None).await
-}
-
-async fn execute_run_with_sink(
+async fn execute_run(
     state: ServerState,
     body: RunRequest,
     stream_sink: Option<tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> TvResult<RunReport> {
     let workspace = body
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let snapshot = state.config.read().await.clone();
     let default_profile = snapshot.default_profile.clone();
-    let mut config = snapshot;
+    let mut config = snapshot.with_workspace(&workspace)?;
     if !state.allow_writes {
         if !body.verification_commands.is_empty() {
             return Err(TvError::Policy(
@@ -1234,6 +1324,7 @@ async fn execute_run_with_sink(
     .await?;
     let mut options = RunOptions::new(body.task);
     options.mode = body.mode;
+    options.model = body.model.filter(|model| !model.trim().is_empty());
     options.session_id = body.session_id;
     options.resume = body.resume;
     options.verification_commands = if state.allow_writes {
@@ -1245,6 +1336,7 @@ async fn execute_run_with_sink(
     options.plan_id = body.plan_id;
     options.auto_plan = body.auto_plan;
     options.stream_sink = stream_sink;
+    options.cancel = cancel;
     runtime.run(options).await
 }
 
@@ -1338,7 +1430,6 @@ mod tests {
             config: Arc::new(tokio::sync::RwLock::new(Config::default())),
             config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: true,
             approvals: ApprovalBroker::default(),
@@ -1348,6 +1439,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/v1/approvals")
                     .body(Body::empty())
                     .unwrap(),
@@ -1358,6 +1450,7 @@ mod tests {
         let authorized = app
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/v1/approvals")
                     .header("authorization", "Bearer secret")
                     .body(Body::empty())
@@ -1377,7 +1470,6 @@ mod tests {
             config: Arc::new(tokio::sync::RwLock::new(config)),
             config_path: temp.path().join("config.toml"),
             paths,
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1385,6 +1477,7 @@ mod tests {
         let response = router(state)
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/health")
                     .body(Body::empty())
                     .unwrap(),
@@ -1421,7 +1514,6 @@ mod config_api_tests {
             config: Arc::new(tokio::sync::RwLock::new(config)),
             config_path: temp.path().join("config.toml"),
             paths,
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1439,6 +1531,7 @@ mod config_api_tests {
             None => Body::empty(),
         };
         let request = Request::builder()
+            .header("host", "localhost")
             .method(method)
             .uri(uri)
             .header("authorization", "Bearer secret")
@@ -1450,6 +1543,74 @@ mod config_api_tests {
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn requests_from_other_computers_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = state(&temp);
+        let config = state.config.clone();
+        let app = router(state);
+        let send = |method: &'static str,
+                    uri: &'static str,
+                    headers: Vec<(&'static str, &'static str)>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", "Bearer secret")
+                    .header("content-type", "application/json");
+                for (name, value) in headers {
+                    request = request.header(name, value);
+                }
+                app.oneshot(request.body(Body::from("{}")).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let local = vec![("host", "127.0.0.1:8787")];
+        assert_eq!(send("GET", "/v1/models", local).await, StatusCode::OK);
+        let rebinding = vec![("host", "attacker.example:8787")];
+        assert_eq!(
+            send("GET", "/v1/models", rebinding).await,
+            StatusCode::FORBIDDEN
+        );
+        // A tunnel that lets the caller choose the Host header.
+        let tunnel = vec![("host", "localhost"), ("x-forwarded-for", "203.0.113.9")];
+        assert_eq!(
+            send("GET", "/v1/models", tunnel).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("GET", "/v1/models", vec![]).await,
+            StatusCode::FORBIDDEN
+        );
+
+        config.write().await.server.allowed_hosts = vec!["agent.example".into()];
+        let named = vec![
+            ("host", "agent.example"),
+            ("x-forwarded-for", "203.0.113.9"),
+        ];
+        assert_eq!(
+            send("GET", "/v1/models", named.clone()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("POST", "/v1/providers", named).await,
+            StatusCode::FORBIDDEN,
+            "a read-only server must not accept new provider addresses remotely"
+        );
+    }
+
+    #[test]
+    fn token_comparison_needs_the_whole_token() {
+        assert!(same_token("secret", "secret"));
+        assert!(!same_token("secre", "secret"));
+        assert!(!same_token("secreT", "secret"));
+        assert!(!same_token("", "secret"));
+        assert_eq!(host_name("[::1]:8787"), "[::1]");
     }
 
     #[tokio::test]
@@ -1562,7 +1723,6 @@ mod run_tests {
             config: Arc::new(tokio::sync::RwLock::new(Config::default())),
             config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
-            approver: Arc::new(AutoApprover { allow: false }),
             token: None,
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1570,6 +1730,7 @@ mod run_tests {
         let response = router(state)
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/v1/status")
                     .body(Body::empty())
                     .unwrap(),
@@ -1616,7 +1777,6 @@ mod run_tests {
             config: Arc::new(tokio::sync::RwLock::new(Config::default())),
             config_path: temp.path().join("config.toml"),
             paths,
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1632,6 +1792,7 @@ mod run_tests {
                 .clone()
                 .oneshot(
                     Request::builder()
+                        .header("host", "localhost")
                         .uri(uri)
                         .header("authorization", "Bearer secret")
                         .body(Body::empty())
@@ -1645,6 +1806,7 @@ mod run_tests {
             app.clone()
                 .oneshot(
                     Request::builder()
+                        .header("host", "localhost")
                         .uri("/v1/plans")
                         .header("authorization", "Bearer secret")
                         .body(Body::empty())
@@ -1663,6 +1825,7 @@ mod run_tests {
             app.clone()
                 .oneshot(
                     Request::builder()
+                        .header("host", "localhost")
                         .uri("/v1/tools")
                         .header("authorization", "Bearer secret")
                         .body(Body::empty())
@@ -1684,6 +1847,7 @@ mod run_tests {
         let unauthorized = app
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/v1/plans")
                     .body(Body::empty())
                     .unwrap(),
@@ -1726,7 +1890,6 @@ mod run_tests {
             config: Arc::new(tokio::sync::RwLock::new(Config::default())),
             config_path: temp.path().join("config.toml"),
             paths,
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: true,
             approvals: ApprovalBroker::default(),
@@ -1736,6 +1899,7 @@ mod run_tests {
             .clone()
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/v1/changes?run=run-undo")
                     .header("authorization", "Bearer secret")
                     .body(Body::empty())
@@ -1748,6 +1912,7 @@ mod run_tests {
             .clone()
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/v1/replay/run-undo")
                     .header("authorization", "Bearer secret")
                     .body(Body::empty())
@@ -1761,6 +1926,7 @@ mod run_tests {
                 .clone()
                 .oneshot(
                     Request::builder()
+                        .header("host", "localhost")
                         .uri(uri)
                         .header("authorization", "Bearer secret")
                         .body(Body::empty())
@@ -1773,6 +1939,7 @@ mod run_tests {
         let undo = app
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .method("POST")
                     .uri("/v1/undo")
                     .header("authorization", "Bearer secret")
@@ -1800,7 +1967,6 @@ mod run_tests {
             config: Arc::new(tokio::sync::RwLock::new(Config::default())),
             config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1808,6 +1974,7 @@ mod run_tests {
         let response = router(state)
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .method("POST")
                     .uri("/v1/run")
                     .header("authorization", "Bearer secret")
@@ -1833,7 +2000,6 @@ mod run_tests {
             config: Arc::new(tokio::sync::RwLock::new(Config::default())),
             config_path: temp.path().join("config.toml"),
             paths: Paths::for_home(temp.path()),
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1841,6 +2007,7 @@ mod run_tests {
         let response = router(state)
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/health")
                     .header("origin", "https://evil.example")
                     .body(Body::empty())
@@ -1887,7 +2054,6 @@ mod run_tests {
             config: Arc::new(tokio::sync::RwLock::new(config)),
             config_path: temp.path().join("config.toml"),
             paths,
-            approver: Arc::new(AutoApprover { allow: true }),
             token: Some("secret".into()),
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1895,6 +2061,7 @@ mod run_tests {
         let response = router(state)
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .method("POST")
                     .uri("/v1/run")
                     .header("authorization", "Bearer secret")
@@ -1976,7 +2143,6 @@ mod stream_tests {
             config: Arc::new(tokio::sync::RwLock::new(config)),
             config_path: temp.path().join("config.toml"),
             paths,
-            approver: Arc::new(AutoApprover { allow: false }),
             token: Some("secret".into()),
             allow_writes: false,
             approvals: ApprovalBroker::default(),
@@ -1984,6 +2150,7 @@ mod stream_tests {
         let response = router(state)
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .method("POST")
                     .uri("/v1/run/stream")
                     .header("authorization", "Bearer secret")

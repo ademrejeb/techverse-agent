@@ -249,6 +249,7 @@ tv config set context.max_context 16000
 ## API server
 
 ```bash
+tv trust [path]          # let this folder's .tv.toml and plugins run commands
 tv serve                 # read-only by default
 tv serve --allow-writes  # explicit writes; set TV_SERVER_TOKEN
 ```

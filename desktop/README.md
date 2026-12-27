@@ -23,10 +23,10 @@ source tree.
 
 ## Screens
 
-Overview, workspace (streaming run with profile/mode/model controls and an
-approval dialog), sessions (search, transcript, continue), plans/tasks,
-working-tree diff, recorded changes + undo, replay timeline, usage metrics,
-tool registry, catalog (agents/skills/MCP/memory) and connection settings.
+New task (streaming run with agent, mode and model, and an approval dialog),
+overview, sessions, plans, changes and restore, recordings, usage, providers,
+models, tools, agents and skills, and settings. The interface uses
+`@adem.rejeb/ui`; `src/styles.css` only does layout.
 
 Approvals are served by `tv serve --allow-writes` at `/v1/approvals`; the
 desktop polls while a run is active. Undo posts `/v1/undo` after an explicit
