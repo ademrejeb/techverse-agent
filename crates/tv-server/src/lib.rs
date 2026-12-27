@@ -408,6 +408,8 @@ fn cors_layer() -> CorsLayer {
                     || value.starts_with("http://127.0.0.1:")
                     || value.starts_with("https://127.0.0.1:")
                     || value.starts_with("vscode-webview://")
+                    // The desktop app's own pages: Windows, then macOS and Linux.
+                    || matches!(value, "http://tauri.localhost" | "tauri://localhost")
             })
         }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
@@ -1994,7 +1996,7 @@ mod run_tests {
     }
 
     #[tokio::test]
-    async fn hostile_cors_origin_is_not_allowed() {
+    async fn only_local_apps_may_read_the_api_from_a_page() {
         let temp = tempfile::tempdir().unwrap();
         let state = ServerState {
             config: Arc::new(tokio::sync::RwLock::new(Config::default())),
@@ -2004,22 +2006,33 @@ mod run_tests {
             allow_writes: false,
             approvals: ApprovalBroker::default(),
         };
-        let response = router(state)
-            .oneshot(
-                Request::builder()
-                    .header("host", "localhost")
-                    .uri("/health")
-                    .header("origin", "https://evil.example")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(response
-            .headers()
-            .get("access-control-allow-origin")
-            .is_none());
+        for (origin, allowed) in [
+            ("http://tauri.localhost", true),
+            ("tauri://localhost", true),
+            ("http://localhost:1420", true),
+            ("https://evil.example", false),
+            ("http://tauri.localhost.evil.example", false),
+        ] {
+            let response = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .header("host", "localhost")
+                        .uri("/health")
+                        .header("origin", origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                allowed,
+                "{origin}"
+            );
+        }
     }
 
     #[tokio::test]

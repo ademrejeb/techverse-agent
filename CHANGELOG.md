@@ -13,6 +13,7 @@
   text converters, file monitors).
 
 ### Fixed
+- The installed desktop app can connect: the API refused its address before.
 - Stopping a run stops it at once, also while the model is answering or an
   approval is open. A run whose app was closed stops too.
 - The desktop app uses the chosen model and project folder, and never sends a task
