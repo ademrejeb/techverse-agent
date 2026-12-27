@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- A folder's own `.tv.toml` and `.tv/plugins` no longer run commands, turn off
+  approvals or redirect provider keys until you run `tv trust` in it.
+  **If you wrote one yourself, run `tv trust` once.**
+- The API refuses requests from tunnels, proxies and other host names unless
+  `server.allowed_hosts` names them, and `/health` no longer shows local paths.
+- Delegated agents on a write-enabled server ask for approval like any other run.
+- Git tools ignore programs set in a repository's own Git config (diff drivers,
+  text converters, file monitors).
+
+### Fixed
+- The installed desktop app can connect: the API refused its address before.
+- Stopping a run stops it at once, also while the model is answering or an
+  approval is open. A run whose app was closed stops too.
+- The desktop app uses the chosen model and project folder, and never sends a task
+  twice after a connection error.
+- The terminal UI no longer redraws 60 times a second while idle.
+
+### Changed
+- The desktop app is rebuilt on `@adem.rejeb/ui` 1.0.1 with light and dark themes.
+
+
 ## 0.1.0 — 2026-12-12
 
 Initial vertical slice:

@@ -1274,6 +1274,14 @@ pub async fn run(
 
     let mut app = ChatApp::new(&config, config_path, paths.clone(), workspace.clone());
     app.refresh_runtime(&runtime);
+    if !config.is_trusted(&workspace)
+        && (workspace.join(".tv.toml").exists() || workspace.join(".tv/plugins").exists())
+    {
+        app.system(
+            "This folder has its own settings or plugins. They stay off until you run `tv trust` in it."
+                .to_string(),
+        );
+    }
     if let Some(task) = initial_task.filter(|task| !task.trim().is_empty()) {
         app.user(task.clone());
         app.pending_task = Some(task);
@@ -1308,13 +1316,18 @@ async fn event_loop(
     workspace: &Path,
     mut approvals: mpsc::UnboundedReceiver<ApprovalEnvelope>,
 ) -> TvResult<()> {
+    let mut changed = true;
     loop {
-        app.spinner = app.spinner.wrapping_add(1);
-        terminal.draw(|frame| draw(frame, app))?;
+        // Nothing moves while idle, so draw only after something happened.
+        if changed {
+            terminal.draw(|frame| draw(frame, app))?;
+            changed = false;
+        }
         while event::poll(Duration::from_millis(0))? {
             if let Event::Key(key) = event::read()? {
                 app.handle_key(key);
             }
+            changed = true;
         }
         if app.quit {
             return Ok(());
@@ -1348,19 +1361,25 @@ async fn event_loop(
                     Err(error) => app.system(format!("Runtime reload failed: {error}")),
                 }
             }
+            changed = true;
             continue;
         }
         if let Some(task) = app.pending_task.take() {
             run_task(terminal, app, &*runtime, &mut approvals, task).await?;
+            changed = true;
             continue;
         }
         if let Ok(envelope) = approvals.try_recv() {
             app.enqueue_approval(envelope);
+            changed = true;
             continue;
         }
         tokio::select! {
-            Some(envelope) = approvals.recv() => app.enqueue_approval(envelope),
-            _ = tokio::time::sleep(Duration::from_millis(16)) => {}
+            Some(envelope) = approvals.recv() => {
+                app.enqueue_approval(envelope);
+                changed = true;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
         }
     }
 }

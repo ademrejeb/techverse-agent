@@ -37,7 +37,12 @@ not a prompt instruction.
     containers do not support the same read-only flags.
   The backend is recorded in the tool result. `strict` fails explicitly when
   bubblewrap is unavailable.
-- **Local API** binds loopback. `tv serve` denies writes unless `--allow-writes`
+- **Folder trust.** A folder's own `.tv.toml` and `.tv/plugins` can start
+  programs, so they stay off until you run `tv trust` in it. Before that, only
+  `[context]`, `[roles]`, `default_profile` and the `[execution]` limits apply.
+- **Local API** binds loopback and refuses requests that arrive through a tunnel,
+  a proxy or another host name (`server.allowed_hosts` opts a name in; a
+  read-only server still refuses settings changes from it). `tv serve` denies writes unless `--allow-writes`
   is passed. `TV_SERVER_TOKEN` is mandatory for `/v1`; only `/health` is public. If unset, `tv serve` generates a user-only `server.token` file. Use bearer auth
   setup.
 - **Redaction.** Common API keys, tokens, passwords, private-key markers and
@@ -82,6 +87,8 @@ a process because the model must request a tool and the runtime validates it.
   task, a skill or a repository.
 - A malicious MCP server can return harmful data; approval and output limits
   reduce, but do not eliminate, that risk.
+- Trusting a folder does not make its Git filters or language servers safe:
+  `rust-analyzer`, for example, runs build scripts.
 - The local API is not a multi-user service. Do not expose it to a network.
 
 ## Network isolation

@@ -202,11 +202,14 @@ speculative_tokens = 0
 bind = "127.0.0.1"
 port = 8787
 token_env = "TV_SERVER_TOKEN"
+# Other host names that may use the API, such as a tunnel. Empty: this computer only.
+allowed_hosts = []
 ```
 
 ## Project overlay
 
-`<workspace>/.tv.toml`:
+`<workspace>/.tv.toml`. Settings that can run commands, loosen approvals or move a
+provider only apply after `tv trust` in that folder:
 
 ```toml
 [execution]

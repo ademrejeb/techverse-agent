@@ -1,6 +1,8 @@
 export interface AgentStatus {
   version: string;
   default_profile: string;
+  /** False when the API was started without --allow-writes. */
+  allow_writes?: boolean;
   providers: {
     name: string;
     kind: string;

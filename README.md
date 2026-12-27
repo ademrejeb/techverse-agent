@@ -497,7 +497,8 @@ Endpoints: `GET /health`, `GET /v1/status`, `GET /v1/models`, `GET /v1/agents`,
 The launcher at `../suite` exposes a `TechVerse Agent` card and a proxied
 `/agent` console (`/api/agent/status`, `/api/agent/run`). The API remains a host
 process because tools execute against real workspace paths; the launcher
-container only probes `http://host.docker.internal:8787/health`. See
+container only probes `http://host.docker.internal:8787/health`. The API refuses
+other host names, so add `host.docker.internal` to `server.allowed_hosts`. See
 `../suite/README.md` and `scripts/start-agent.cmd`.
 
 ## Development

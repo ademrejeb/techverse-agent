@@ -12,15 +12,16 @@ Authorization: Bearer <token>
 x-tv-token: <token>
 ```
 
-`/health` is public. Without a token the API is unauthenticated; it still binds
-`127.0.0.1` by default.
+`/health` needs no token. Every route, `/health` included, answers `403` to
+requests that come through a tunnel, a proxy or another host name, unless
+`server.allowed_hosts` lists that name.
 
 ## Endpoints
 
 ### `GET /health`
 
 ```json
-{"ok":true,"name":"techverse-agent","version":"0.1.0","workspace_default":"...","server":{"bind":"127.0.0.1","port":8787}}
+{"ok":true,"name":"techverse-agent","version":"0.2.0"}
 ```
 
 ### `GET /v1/status`
@@ -48,6 +49,7 @@ Request:
 ```json
 {
   "task": "add a focused parser test",
+  "model": "openrouter/some-model",
   "profile": "tester",
   "mode": "autonomous",
   "workspace": "C:/work/project",

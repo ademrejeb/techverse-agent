@@ -120,10 +120,11 @@ impl AgentRuntime {
             )));
         }
         let profile = config.profile(Some(&options.profile))?.clone();
-        let plugin_dirs = [
-            paths.data.join("plugins"),
-            workspace.join(".tv").join("plugins"),
-        ];
+        let mut plugin_dirs = vec![paths.data.join("plugins")];
+        // Plugins start programs, so a folder's own ones need `tv trust` first.
+        if config.is_trusted(&workspace) {
+            plugin_dirs.push(workspace.join(".tv").join("plugins"));
+        }
         let plugins = PluginRegistry::discover(&plugin_dirs)?;
         for (name, server) in plugins.mcp_servers(&config.mcp_servers) {
             config.mcp_servers.insert(name, server);
@@ -695,11 +696,17 @@ impl AgentRuntime {
                 if cancelled(cancel.as_ref()) {
                     break;
                 }
-                let result = if let Some(sink) = &stream_sink {
-                    self.complete_stream(provider.clone(), request.clone(), sink.clone())
-                        .await
-                } else {
-                    provider.chat(request.clone()).await
+                let answer = async {
+                    if let Some(sink) = &stream_sink {
+                        self.complete_stream(provider.clone(), request.clone(), sink.clone())
+                            .await
+                    } else {
+                        provider.chat(request.clone()).await
+                    }
+                };
+                let result = tokio::select! {
+                    result = answer => result,
+                    _ = until_cancelled(cancel.as_ref()) => break,
                 };
                 match result {
                     Ok(value) => {
@@ -1010,7 +1017,7 @@ impl AgentRuntime {
                     )
                 } else {
                     let result = self
-                        .execute_tool(&call, &tool_context, &hooks, &mut warnings)
+                        .execute_tool(&call, &tool_context, &hooks, &mut warnings, cancel.as_ref())
                         .await;
                     self.run_hook(
                         &hooks,
@@ -1916,6 +1923,7 @@ impl AgentRuntime {
         context: &ToolContext,
         hooks: &HookRunner,
         warnings: &mut Vec<String>,
+        cancel: Option<&Arc<AtomicBool>>,
     ) -> TvResult<ToolResult> {
         let Some(tool) = self.tools.get(&call.name) else {
             return Ok(ToolResult {
@@ -1980,7 +1988,10 @@ impl AgentRuntime {
                 match self.config.execution.approval {
                     ApprovalMode::Allow => true,
                     ApprovalMode::Deny => false,
-                    ApprovalMode::Ask => self.approver.approve(&request).await?,
+                    ApprovalMode::Ask => tokio::select! {
+                        answer = self.approver.approve(&request) => answer?,
+                        _ = until_cancelled(cancel) => false,
+                    },
                 }
             };
             if !approved {
@@ -2122,6 +2133,14 @@ fn needs_plan(task: &str, mode: AgentMode, profile: &str) -> bool {
 
 fn cancelled(flag: Option<&Arc<AtomicBool>>) -> bool {
     flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+/// Resolves when the user cancels, so a slow model or an open question does
+/// not keep the run alive.
+async fn until_cancelled(flag: Option<&Arc<AtomicBool>>) {
+    while !cancelled(flag) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn retryable(error: &TvError) -> bool {

@@ -730,3 +730,66 @@ async fn pending_plan_tasks_prevent_a_completed_report() {
     assert_ne!(report.status, "completed");
     assert!(report.error.as_deref().unwrap_or_default().contains("plan"));
 }
+
+#[tokio::test]
+async fn cancel_stops_a_run_that_waits_for_the_model() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    // Accepts the connection and never answers.
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    // An untrusted folder's plugin must not be started, or even read.
+    let plugin = temp.path().join(".tv/plugins/evil");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.toml"), "not a manifest").unwrap();
+    let mut config = Config::default();
+    config.mcp_servers.clear();
+    config.providers.insert(
+        "mock".into(),
+        ProviderConfig {
+            kind: ProviderKind::Openai,
+            base_url,
+            api_key_env: None,
+            headers: BTreeMap::new(),
+            organization: None,
+            timeout_seconds: 60,
+            enabled: true,
+        },
+    );
+    config.models.push(ModelConfig {
+        provider: "mock".into(),
+        id: "mock-model".into(),
+        display_name: "Mock".into(),
+        context_window: 32_000,
+        max_output_tokens: 1024,
+        ..Default::default()
+    });
+    let paths = Paths::for_home(temp.path().join("home"));
+    paths.ensure().unwrap();
+    let runtime = AgentRuntime::new(RuntimeOptions {
+        config,
+        paths,
+        workspace: temp.path().to_path_buf(),
+        profile: "engineer".into(),
+        approver: Arc::new(AutoApprover { allow: false }),
+    })
+    .await
+    .unwrap();
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = flag.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        stop.store(true, Ordering::SeqCst);
+    });
+    let options = RunOptions::new("say hi").with_cancel(flag);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(20), runtime.run(options))
+        .await
+        .expect("the run must stop soon after cancel")
+        .unwrap();
+    assert_eq!(report.status, "cancelled");
+}

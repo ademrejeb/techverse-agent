@@ -15,7 +15,8 @@ fn appcontainer_executes_a_command_or_reports_unavailable() {
             "--workspace",
             &workspace.path().to_string_lossy(),
             "--json",
-            "whoami",
+            // By full path: Git Bash puts its own whoami first, which cannot start here.
+            r"C:\Windows\System32\whoami.exe",
         ])
         .env("TV_HOME", home.path())
         .output()

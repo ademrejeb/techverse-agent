@@ -1,4 +1,46 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  CodeBlock,
+  Collapsible,
+  CopyButton,
+  DescriptionList,
+  EmptyState,
+  FormField,
+  Input,
+  List,
+  Modal,
+  PasswordInput,
+  SearchInput,
+  Select,
+  Spinner,
+  StatCard,
+  Table,
+  Textarea,
+  ThemeToggle,
+  useConfirm,
+  useToast,
+} from "@adem.rejeb/ui";
+import {
+  BarChart3,
+  Blocks,
+  FolderOpen,
+  GitCompare,
+  History,
+  LayoutDashboard,
+  ListChecks,
+  MessageSquare,
+  Plug,
+  Route,
+  Settings as SettingsIcon,
+  SquarePen,
+  Video,
+  Wrench,
+} from "lucide-react";
+
 import {
   api,
   ApiError,
@@ -11,8 +53,6 @@ import {
   type Connection,
   type Metrics,
   type Plan,
-  type ProviderPreset,
-  type ProviderRow,
   type ProvidersResponse,
   type ReplayEvent,
   type ReplayRecording,
@@ -22,63 +62,83 @@ import {
   type StreamEvent,
   type ToolDefinition,
 } from "./api";
+import { Markdown } from "./Markdown";
 
-type Screen =
-  | "home"
-  | "chat"
-  | "sessions"
-  | "plan"
-  | "changes"
-  | "replay"
-  | "metrics"
-  | "providers"
-  | "routing"
-  | "tools"
-  | "catalog"
-  | "settings";
+type AgentInfo = { mode?: string; model?: string | null; tools?: string[] };
+type Skill = { name: string; description: string; path: string; source?: string };
+type McpServer = {
+  name: string;
+  transport: string;
+  enabled: boolean;
+  command?: string | null;
+  url?: string | null;
+};
+type MemoryRecord = {
+  id: string;
+  kind: string;
+  content: string;
+  confidence: number;
+  source: string;
+};
 
-const PROFILES = [
-  "engineer",
-  "architect",
-  "reviewer",
-  "debugger",
-  "tester",
-  "security",
-  "researcher",
-  "explorer",
-  "docs",
-  "planner",
-  "coder",
-  "fast",
+const SCREENS = {
+  chat: { label: "New task", icon: SquarePen, group: "Work" },
+  home: { label: "Overview", icon: LayoutDashboard, group: "Work" },
+  sessions: { label: "Sessions", icon: MessageSquare, group: "Work" },
+  plan: { label: "Plans", icon: ListChecks, group: "Work" },
+  changes: { label: "Changes", icon: GitCompare, group: "Work" },
+  replay: { label: "Recordings", icon: Video, group: "Work" },
+  metrics: { label: "Usage", icon: BarChart3, group: "Work" },
+  providers: { label: "Providers", icon: Plug, group: "Set up" },
+  routing: { label: "Models", icon: Route, group: "Set up" },
+  tools: { label: "Tools", icon: Wrench, group: "Set up" },
+  catalog: { label: "Agents and skills", icon: Blocks, group: "Set up" },
+  settings: { label: "Settings", icon: SettingsIcon, group: "Set up" },
+} as const;
+type Screen = keyof typeof SCREENS;
+
+const MODES = [
+  { value: "autonomous", label: "Build" },
+  { value: "plan", label: "Plan only" },
+  { value: "review", label: "Review" },
+  { value: "research", label: "Research" },
+  { value: "local-efficient", label: "Small local model" },
 ];
 
-const SCREENS: { id: Screen; label: string; key: string }[] = [
-  { id: "home", label: "Overview", key: "1" },
-  { id: "chat", label: "Workspace", key: "2" },
-  { id: "sessions", label: "Sessions", key: "3" },
-  { id: "plan", label: "Plan & tasks", key: "4" },
-  { id: "changes", label: "Changes", key: "5" },
-  { id: "replay", label: "Replay", key: "8" },
-  { id: "metrics", label: "Usage", key: "6" },
-  { id: "providers", label: "Providers", key: "p" },
-  { id: "routing", label: "Models & roles", key: "m" },
-  { id: "tools", label: "Tools", key: "7" },
-  { id: "catalog", label: "Catalog", key: "9" },
-  { id: "settings", label: "Settings", key: "," },
-];
+const EMPTY_PROVIDER = {
+  preset: "",
+  name: "",
+  base_url: "",
+  api_key_env: "",
+  api_key: "",
+  model: "",
+};
+
+const PROJECTS_KEY = "tv.desktop.projects";
+const number = new Intl.NumberFormat();
+
+/** Commands of the desktop shell. Null in a plain browser. */
+async function shell(command: string): Promise<string | null> {
+  const invoke = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: { invoke?: (name: string) => Promise<unknown> };
+    }
+  ).__TAURI_INTERNALS__?.invoke;
+  if (!invoke) return null;
+  const result = await invoke(command);
+  return typeof result === "string" && result ? result : null;
+}
 
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 401) {
-      return "API token rejected. Copy the token from the agent data folder (server.token) into Settings.";
-    }
-    return `${error.status}: ${error.message}`;
+    return error.status === 401
+      ? "The agent did not accept this token. Copy it from server.token in the agent's data folder into Settings."
+      : error.message;
   }
   if (error instanceof TypeError && /fetch|network/i.test(error.message)) {
-    return "Cannot reach the local agent API. Start it with `tv serve`, then press reconnect.";
+    return "The agent is not running. Start it with 'tv serve', then press Reconnect.";
   }
-  if (error instanceof Error) return error.message;
-  return String(error);
+  return error instanceof Error ? error.message : String(error);
 }
 
 function baseName(path: string): string {
@@ -86,1632 +146,1298 @@ function baseName(path: string): string {
   return trimmed.split(/[\\/]/).pop() || trimmed;
 }
 
-const PROJECTS_KEY = "tv.desktop.projects";
+/** Windows puts a device prefix in front of canonical paths. */
+function plainPath(path: string): string {
+  return path.replace(/^\\\\\?\\/, "");
+}
+
+function count(value: number, noun: string): string {
+  return `${number.format(value)} ${noun}${value === 1 ? "" : "s"}`;
+}
 
 function loadProjects(): string[] {
   try {
-    const raw = localStorage.getItem(PROJECTS_KEY);
-    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+    const parsed = JSON.parse(localStorage.getItem(PROJECTS_KEY) || "[]") as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
   } catch {
     return [];
   }
 }
 
-function rememberProject(path: string, current: string[]): string[] {
-  const next = [path, ...current.filter((item) => item !== path)].slice(0, 8);
-  localStorage.setItem(PROJECTS_KEY, JSON.stringify(next));
-  return next;
+function sentence(value: string): string {
+  const text = value.replace(/[-_]/g, " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-function LogoMark() {
+function StatusBadge({ value }: { value: string }) {
+  const variant =
+    value === "completed"
+      ? "success"
+      : ["failed", "cancelled", "blocked"].includes(value)
+        ? "danger"
+        : ["running", "interrupted", "in-progress", "active"].includes(value)
+          ? "warning"
+          : "neutral";
   return (
-    <svg viewBox="0 0 40 40" className="logo-mark" role="img" aria-label="TechVerse Agent">
-      <defs>
-        <linearGradient id="tv-logo-gradient" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#38bdf8" />
-          <stop offset="0.55" stopColor="#818cf8" />
-          <stop offset="1" stopColor="#a78bfa" />
-        </linearGradient>
-      </defs>
-      <rect x="2.5" y="2.5" width="35" height="35" rx="10" fill="#0b1017" stroke="url(#tv-logo-gradient)" strokeWidth="2" />
-      <path d="M11 13.5h18M20 13.5v14" stroke="url(#tv-logo-gradient)" strokeWidth="3.4" strokeLinecap="round" />
-      <circle cx="28.5" cy="27.5" r="2.4" fill="#34d399" />
-      <path d="M9.5 28.5c3.2-1.6 5.8-1.6 8 0" stroke="#38bdf8" strokeWidth="1.8" strokeLinecap="round" fill="none" opacity="0.8" />
+    <Badge variant={variant} size="sm">
+      {sentence(value)}
+    </Badge>
+  );
+}
+
+function Empty({ children }: { children: ReactNode }) {
+  return <p className="empty-line">{children}</p>;
+}
+
+function Logo() {
+  return (
+    <svg viewBox="0 0 32 32" className="logo" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="var(--ui-primary)" />
+      <path
+        d="M9 11h14M16 11v11"
+        stroke="var(--ui-primary-foreground)"
+        strokeWidth="3"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
 
-function Markdownish({ text }: { text: string }) {
-  return <pre className="answer">{text}</pre>;
-}
-
-function StatusBadge({ value }: { value: string }) {
-  const tone =
-    value === "completed"
-      ? "ok"
-      : value === "running" || value === "interrupted"
-        ? "warn"
-        : value === "failed" || value === "cancelled"
-          ? "bad"
-          : "muted";
-  return <span className={`badge ${tone}`}>{value}</span>;
-}
-
 export default function App() {
+  const { success, error: showError } = useToast();
+  const confirm = useConfirm();
   const [connection, setConnection] = useState<Connection>(loadConnection);
-  const [screen, setScreen] = useState<Screen>("home");
+  const [settings, setSettings] = useState(connection);
+  const [screen, setScreen] = useState<Screen>("chat");
+  const [offline, setOffline] = useState("");
   const [status, setStatus] = useState<AgentStatus | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [tools, setTools] = useState<ToolDefinition[]>([]);
-  const [profiles, setProfiles] = useState<string[]>(PROFILES);
-  const [agentInfo, setAgentInfo] = useState<Record<string, { mode?: string; model?: string | null; tools?: string[] }>>({});
-  const [skills, setSkills] = useState<{ name: string; description: string; path: string; source?: string }[]>([]);
-  const [mcpServers, setMcpServers] = useState<{ name: string; transport: string; enabled: boolean; command?: string | null; url?: string | null }[]>([]);
-  const [providerRows, setProviderRows] = useState<ProviderRow[]>([]);
-  const [providerPresets, setProviderPresets] = useState<ProviderPreset[]>([]);
-  const [rolesInfo, setRolesInfo] = useState<RolesResponse | null>(null);
-  const [providerDraft, setProviderDraft] = useState({
-    preset: "",
-    name: "",
-    base_url: "",
-    api_key_env: "",
-    api_key: "",
-    model: "",
-  });
-  const [memoryRecords, setMemoryRecords] = useState<{ id: string; kind: string; content: string; confidence: number; source: string }[]>([]);
+  const [agents, setAgents] = useState<Record<string, AgentInfo>>({});
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
+  const [providers, setProviders] = useState<ProvidersResponse>({ providers: [], presets: [] });
+  const [roles, setRoles] = useState<RolesResponse | null>(null);
+  const [memory, setMemory] = useState<MemoryRecord[]>([]);
+  const [providerDraft, setProviderDraft] = useState(EMPTY_PROVIDER);
   const [memoryQuery, setMemoryQuery] = useState("");
+  const [sessionQuery, setSessionQuery] = useState("");
   const [diff, setDiff] = useState("");
   const [changes, setChanges] = useState<ChangesResponse>({ run_id: null, changes: [] });
   const [approvals, setApprovals] = useState<ApprovalView[]>([]);
   const [recordings, setRecordings] = useState<ReplayRecording[]>([]);
-  const [replayEvents, setReplayEvents] = useState<ReplayEvent[]>([]);
-  const [replayRun, setReplayRun] = useState("");
-  const [workspace, setWorkspace] = useState("");
+  const [replay, setReplay] = useState<{ run_id: string; events: ReplayEvent[] } | null>(null);
+  const [workspace, setWorkspace] = useState(() => loadProjects()[0] ?? "");
   const [recentProjects, setRecentProjects] = useState<string[]>(loadProjects);
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [sessionFilter, setSessionFilter] = useState("");
-  const [selectedSession, setSelectedSession] = useState<Session | null>(null);
+  const [working, setWorking] = useState("");
+  const [openSession, setOpenSession] = useState<Session | null>(null);
   const [selectedPlan, setSelectedPlan] = useState<Plan | null>(null);
+
   const [task, setTask] = useState("");
+  const [asked, setAsked] = useState("");
   const [profile, setProfile] = useState("engineer");
   const [mode, setMode] = useState("autonomous");
   const [model, setModel] = useState("");
+  const [running, setRunning] = useState(false);
   const [run, setRun] = useState<RunReport | null>(null);
-  const [live, setLive] = useState<{ deltas: string; tools: string[] }>({
-    deltas: "",
-    tools: [],
-  });
-  const [settings, setSettings] = useState(connection);
+  const [runError, setRunError] = useState("");
+  const [live, setLive] = useState<{ text: string; tools: string[] }>({ text: "", tools: [] });
   const abort = useRef<AbortController | null>(null);
+  const projectInput = useRef<HTMLInputElement>(null);
 
-  const connect = useCallback(
-    async (next: Connection) => {
-      try {
-        const result = await api<AgentStatus>(next, "/v1/status");
-        setConnection(next);
-        saveConnection(next);
-        setStatus(result);
-        setProfile(result.default_profile);
-        setError("");
-        return true;
-      } catch (caught) {
-        setStatus(null);
-        setError(errorText(caught));
-        return false;
-      }
-    },
-    [],
-  );
+  const chooseProject = useCallback((path: string) => {
+    setWorkspace(path);
+    setRecentProjects((current) => {
+      const next = [path, ...current.filter((item) => item !== path)].slice(0, 8);
+      localStorage.setItem(PROJECTS_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (target: Connection) => {
     try {
-      const [nextStatus, nextSessions, nextPlans, nextMetrics, nextTools, nextAgents, nextSkills, nextMcp, nextMemory, nextProviders, nextRoles] =
+      const [status, sessions, plans, metrics, tools, agents, skills, mcp, memory, providers, roles] =
         await Promise.all([
-          api<AgentStatus>(connection, "/v1/status"),
-          api<{ sessions: Session[] }>(connection, "/v1/sessions?limit=30"),
-          api<{ plans: Plan[] }>(connection, "/v1/plans?limit=30"),
-          api<Metrics>(connection, "/v1/metrics"),
-          api<{ tools: ToolDefinition[] }>(connection, "/v1/tools"),
-          api<{ agents: Record<string, { mode?: string; model?: string | null; tools?: string[] }> }>(connection, "/v1/agents"),
-          api<{ skills: { name: string; description: string; path: string; source?: string }[] }>(connection, "/v1/skills"),
-          api<{ servers: { name: string; transport: string; enabled: boolean; command?: string | null; url?: string | null }[] }>(connection, "/v1/mcp"),
-          api<{ memory: { id: string; kind: string; content: string; confidence: number; source: string }[] }>(connection, "/v1/memory?limit=30"),
-          api<ProvidersResponse>(connection, "/v1/providers"),
-          api<RolesResponse>(connection, "/v1/roles"),
+          api<AgentStatus>(target, "/v1/status"),
+          api<{ sessions: Session[] }>(target, "/v1/sessions?limit=30"),
+          api<{ plans: Plan[] }>(target, "/v1/plans?limit=30"),
+          api<Metrics>(target, "/v1/metrics"),
+          api<{ tools: ToolDefinition[] }>(target, "/v1/tools"),
+          api<{ agents: Record<string, AgentInfo> }>(target, "/v1/agents"),
+          api<{ skills: Skill[] }>(target, "/v1/skills"),
+          api<{ servers: McpServer[] }>(target, "/v1/mcp"),
+          api<{ memory: MemoryRecord[] }>(target, "/v1/memory?limit=30"),
+          api<ProvidersResponse>(target, "/v1/providers"),
+          api<RolesResponse>(target, "/v1/roles"),
         ]);
-      setStatus(nextStatus);
-      setSessions(nextSessions.sessions);
-      setPlans(nextPlans.plans);
-      setMetrics(nextMetrics);
-      setTools(nextTools.tools);
-      const agentNames = Object.keys(nextAgents.agents);
-      if (agentNames.length > 0) {
-        setProfiles(agentNames.sort());
-      }
-      setAgentInfo(nextAgents.agents);
-      setSkills(nextSkills.skills);
-      setMcpServers(nextMcp.servers);
-      setMemoryRecords(nextMemory.memory);
-      setProviderRows(nextProviders.providers);
-      setProviderPresets(nextProviders.presets);
-      setRolesInfo(nextRoles);
-      setError("");
+      setStatus(status);
+      setSessions(sessions.sessions);
+      setPlans(plans.plans);
+      setMetrics(metrics);
+      setTools(tools.tools);
+      setAgents(agents.agents);
+      setSkills(skills.skills);
+      setMcpServers(mcp.servers);
+      setMemory(memory.memory);
+      setProviders(providers);
+      setRoles(roles);
+      setOffline("");
+      return status;
     } catch (caught) {
-      setError(errorText(caught));
+      setStatus(null);
+      setOffline(errorText(caught));
+      return null;
     }
-  }, [connection]);
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
     void (async () => {
-      let active = connection;
-      const invoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (name: string) => Promise<unknown> } })
-        .__TAURI_INTERNALS__?.invoke;
-      if (invoke) {
-        try {
-          const launched = await invoke("local_workspace");
-          if (typeof launched === "string" && launched && !cancelled) {
-            setWorkspace(launched);
-            setRecentProjects((current) => rememberProject(launched, current));
-          }
-        } catch {
-          // Ignore; workspace can be entered manually.
-        }
-        if (!active.token) {
-          try {
-            const token = await invoke("local_api_token");
-            if (typeof token === "string" && token && !cancelled) {
-              active = { ...active, token };
-              saveConnection(active);
-              setConnection(active);
-              setSettings(active);
-            }
-          } catch {
-            // Browser preview or unavailable token: keep manual settings.
-          }
-        }
-      }
-      const ok = await connect(active);
-      if (ok && !cancelled) await refresh();
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [connect, connection, refresh]);
-
-  const loadDiff = useCallback(async () => {
-    setBusy(true);
-    try {
-      const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
-      const [result, nextChanges] = await Promise.all([
-        api<{ diff: string; workspace: string }>(connection, `/v1/diff${query}`),
-        api<ChangesResponse>(
-          connection,
-          `/v1/changes${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`,
-        ),
-      ]);
-      setDiff(result.diff);
-      setWorkspace(result.workspace);
-      setChanges(nextChanges);
-      setError("");
-    } catch (caught) {
-      setError(errorText(caught));
-    } finally {
-      setBusy(false);
-    }
-  }, [connection, workspace]);
-
-  const searchSessions = useCallback(async () => {
-    try {
-      const query = sessionFilter.trim()
-        ? `?query=${encodeURIComponent(sessionFilter.trim())}&limit=30`
-        : "?limit=30";
-      const result = await api<{ sessions: Session[] }>(
-        connection,
-        `/v1/sessions${query}`,
-      );
-      setSessions(result.sessions);
-    } catch (caught) {
-      setError(errorText(caught));
-    }
-  }, [connection, sessionFilter]);
-
-  const openSession = useCallback(
-    async (id: string) => {
+      let target = loadConnection();
       try {
-        const session = await api<Session>(connection, `/v1/sessions/${id}`);
-        setSelectedSession(session);
-        setScreen("sessions");
-      } catch (caught) {
-        setError(errorText(caught));
+        const launched = await shell("local_workspace");
+        if (launched) chooseProject(plainPath(launched));
+        if (!target.token) {
+          const token = await shell("local_api_token");
+          if (token) {
+            target = { ...target, token };
+            saveConnection(target);
+            setConnection(target);
+            setSettings(target);
+          }
+        }
+      } catch {
+        // The folder and token can still be entered by hand.
       }
-    },
-    [connection],
-  );
+      const status = await refresh(target);
+      if (status) setProfile(status.default_profile);
+    })();
+  }, [chooseProject, refresh]);
 
-  const startRun = useCallback(async () => {
-    if (!task.trim() || busy) return;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    setRun(null);
-    setLive({ deltas: "", tools: [] });
+  /** Run one request, showing its failure as a toast. */
+  async function attempt(name: string, action: () => Promise<void>) {
+    setWorking(name);
+    try {
+      await action();
+    } catch (caught) {
+      showError(errorText(caught));
+    } finally {
+      setWorking("");
+    }
+  }
+
+  const post = <T,>(path: string, body: unknown) =>
+    api<T>(connection, path, { method: "POST", body: JSON.stringify(body) });
+
+  const connect = () =>
+    attempt("connect", async () => {
+      const next = { ...settings, base: settings.base.trim().replace(/\/+$/, "") };
+      await api<AgentStatus>(next, "/v1/status");
+      setConnection(next);
+      saveConnection(next);
+      await refresh(next);
+      success("Connected");
+    });
+
+  const pickProject = () =>
+    attempt("project", async () => {
+      const native = "__TAURI_INTERNALS__" in window;
+      const picked = await shell("pick_folder");
+      if (picked) chooseProject(picked);
+      else if (!native) projectInput.current?.focus();
+    });
+
+  const loadChanges = () =>
+    attempt("changes", async () => {
+      const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+      const [nextDiff, nextChanges] = await Promise.all([
+        api<{ diff: string }>(connection, `/v1/diff${query}`),
+        api<ChangesResponse>(connection, `/v1/changes${query}`),
+      ]);
+      setDiff(nextDiff.diff);
+      setChanges(nextChanges);
+    });
+
+  const loadRecordings = () =>
+    attempt("recordings", async () => {
+      setRecordings(
+        (await api<{ recordings: ReplayRecording[] }>(connection, "/v1/replay")).recordings,
+      );
+    });
+
+  function go(next: Screen) {
+    setScreen(next);
+    if (next === "changes") void loadChanges();
+    if (next === "replay") void loadRecordings();
+  }
+
+  async function startRun() {
+    if (!task.trim() || running) return;
     const controller = new AbortController();
     abort.current = controller;
-    const approvalPoll = window.setInterval(() => {
+    setRunning(true);
+    setAsked(task.trim());
+    setRun(null);
+    setRunError("");
+    setLive({ text: "", tools: [] });
+    const poll = window.setInterval(() => {
       void api<{ approvals: ApprovalView[] }>(connection, "/v1/approvals")
         .then((result) => setApprovals(result.approvals))
         .catch(() => undefined);
     }, 1000);
-    const body = {
-      task: task.trim(),
-      profile,
-      mode,
-      ...(model ? { model } : {}),
-      ...(selectedSession ? { session_id: selectedSession.id } : {}),
-      ...(workspace.trim() ? { workspace: workspace.trim() } : {}),
-    };
     try {
       await streamRun(
         connection,
-        body,
+        {
+          task: task.trim(),
+          profile,
+          mode,
+          ...(model ? { model } : {}),
+          ...(openSession ? { session_id: openSession.id } : {}),
+          ...(workspace.trim() ? { workspace: workspace.trim() } : {}),
+        },
         (event, data) => {
           if (event === "stream") {
-            const streamEvent = data as StreamEvent;
-            if (streamEvent.type === "delta") {
-              setLive((current) => ({
-                ...current,
-                deltas: current.deltas + String(streamEvent.content ?? ""),
-              }));
-            } else if (streamEvent.type === "tool_call") {
-              setLive((current) => ({
-                ...current,
-                tools: [...current.tools, String(streamEvent.name)],
-              }));
+            const item = data as StreamEvent;
+            if (item.type === "delta") {
+              setLive((now) => ({ ...now, text: now.text + String(item.content ?? "") }));
+            } else if (item.type === "tool_call") {
+              setLive((now) => ({ ...now, tools: [...now.tools, String(item.name)] }));
             }
           } else if (event === "report") {
-            const report = data as RunReport;
-            setRun(report);
-            setNotice(
-              `run ${report.status} · ${report.iterations} iterations · ${report.tool_calls} tool calls`,
-            );
+            setRun(data as RunReport);
+            setTask("");
           } else if (event === "error") {
-            setError(String((data as { error?: string }).error || "run failed"));
+            setRunError(String((data as { error?: string }).error || "The run failed."));
           }
         },
         controller.signal,
       );
-      await refresh();
     } catch (caught) {
-      if (!(caught instanceof DOMException && caught.name === "AbortError")) {
-        try {
-          const report = await api<RunReport>(connection, "/v1/run", {
-            method: "POST",
-            body: JSON.stringify(body),
-          });
-          setRun(report);
-        } catch (fallback) {
-          setError(errorText(fallback));
-        }
-      }
+      // Never send the task again: it may already have changed files.
+      setRunError(controller.signal.aborted ? "You stopped this run." : errorText(caught));
     } finally {
-      window.clearInterval(approvalPoll);
+      window.clearInterval(poll);
       setApprovals([]);
-      setBusy(false);
+      setRunning(false);
       abort.current = null;
+      void refresh(connection);
     }
-  }, [busy, connection, mode, model, profile, refresh, selectedSession, task]);
+  }
 
-  const searchMemory = useCallback(async () => {
-    try {
-      const suffix = memoryQuery.trim()
-        ? `?query=${encodeURIComponent(memoryQuery.trim())}&limit=50`
-        : "?limit=30";
-      const result = await api<{ memory: { id: string; kind: string; content: string; confidence: number; source: string }[] }>(
-        connection,
-        `/v1/memory${suffix}`,
-      );
-      setMemoryRecords(result.memory);
-    } catch (caught) {
-      setError(errorText(caught));
-    }
-  }, [connection, memoryQuery]);
+  const answerApproval = (id: string, approved: boolean) =>
+    attempt(id, async () => {
+      await post(`/v1/approvals/${id}`, { approved });
+      setApprovals((current) => current.filter((item) => item.id !== id));
+    });
 
-  const saveProviderFromDraft = useCallback(async () => {
-    try {
-      await api(connection, "/v1/providers", {
-        method: "POST",
-        body: JSON.stringify({
-          ...(providerDraft.preset ? { preset: providerDraft.preset } : {}),
-          ...(providerDraft.name.trim() ? { name: providerDraft.name.trim() } : {}),
-          ...(providerDraft.base_url.trim() ? { base_url: providerDraft.base_url.trim() } : {}),
-          ...(providerDraft.api_key_env.trim() ? { api_key_env: providerDraft.api_key_env.trim() } : {}),
-          ...(providerDraft.api_key.trim() ? { api_key: providerDraft.api_key.trim() } : {}),
-          ...(providerDraft.model.trim() ? { model: providerDraft.model.trim() } : {}),
-        }),
-      });
-      setProviderDraft({ preset: "", name: "", base_url: "", api_key_env: "", api_key: "", model: "" });
-      setNotice("provider saved");
-      await refresh();
-    } catch (caught) {
-      setError(errorText(caught));
-    }
-  }, [connection, providerDraft, refresh]);
-
-  const discoverProviderModels = useCallback(async () => {
-    setBusy(true);
-    try {
-      const result = await api<{ added: string[]; total: number; errors: string[] }>(
-        connection,
-        "/v1/models/discover",
-        { method: "POST" },
-      );
-      setNotice(
-        `discovered ${result.added.length} new model(s) · ${result.total} total` +
-          (result.errors.length ? ` · ${result.errors.length} provider error(s)` : ""),
-      );
-      if (result.errors.length) setError(result.errors.join("; "));
-      await refresh();
-    } catch (caught) {
-      setError(errorText(caught));
-    } finally {
-      setBusy(false);
-    }
-  }, [connection, refresh]);
-
-  const updateRoleModel = useCallback(
-    async (role: string, model: string) => {
-      try {
-        const next = await api<RolesResponse>(connection, `/v1/roles/${role}`, {
-          method: "POST",
-          body: JSON.stringify({ model: model || null }),
-        });
-        setRolesInfo(next);
-        setNotice(`role ${role} → ${model || "auto"}`);
-        await refresh();
-      } catch (caught) {
-        setError(errorText(caught));
-      }
-    },
-    [connection, refresh],
-  );
-
-  const updateAgentBinding = useCallback(
-    async (agent: string, model: string, role?: string) => {
-      try {
-        await api(connection, `/v1/agents/${agent}/model`, {
-          method: "POST",
-          body: JSON.stringify({
-            model: model || null,
-            ...(role !== undefined ? { role } : {}),
-          }),
-        });
-        setNotice(`${agent} updated${role !== undefined ? ` · role ${role || "auto"}` : ""}`);
-        await refresh();
-      } catch (caught) {
-        setError(errorText(caught));
-      }
-    },
-    [connection, refresh],
-  );
-
-  const pickProjectFolder = useCallback(async () => {
-    const invoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: (name: string) => Promise<unknown> } })
-      .__TAURI_INTERNALS__?.invoke;
-    let picked: string | null = null;
-    if (invoke) {
-      try {
-        const result = await invoke("pick_folder");
-        if (typeof result === "string" && result) picked = result;
-      } catch (caught) {
-        setError(errorText(caught));
-        return;
-      }
-    }
-    if (!picked) {
-      picked = window.prompt("Project folder path", workspace || "");
-      if (!picked) return;
-    }
-    const trimmed = picked.trim();
-    if (!trimmed) return;
-    setWorkspace(trimmed);
-    setRecentProjects((current) => rememberProject(trimmed, current));
-    setNotice(`project set to ${trimmed}`);
-  }, [workspace]);
-
-  const loadReplay = useCallback(async () => {
-    try {
-      const list = await api<{ recordings: ReplayRecording[] }>(connection, "/v1/replay");
-      setRecordings(list.recordings);
-    } catch (caught) {
-      setError(errorText(caught));
-    }
-  }, [connection]);
-
-  const openReplay = useCallback(
-    async (runId: string) => {
-      try {
-        const detail = await api<{ run_id: string; events: ReplayEvent[] }>(
-          connection,
-          `/v1/replay/${runId}`,
-        );
-        setReplayRun(detail.run_id);
-        setReplayEvents(detail.events);
-      } catch (caught) {
-        setError(errorText(caught));
-      }
-    },
-    [connection],
-  );
-
-
-  useEffect(() => {
-    if (screen === "replay") {
-      void loadReplay();
-    }
-  }, [loadReplay, screen]);
-
-  const resolveApproval = useCallback(
-    async (id: string, approved: boolean) => {
-      try {
-        await api(connection, `/v1/approvals/${id}`, {
-          method: "POST",
-          body: JSON.stringify({ approved }),
-        });
-        setApprovals((current) => current.filter((item) => item.id !== id));
-      } catch (caught) {
-        setError(errorText(caught));
-      }
-    },
-    [connection],
-  );
-
-  const undoLatest = useCallback(async () => {
+  async function undoRun() {
     if (!changes.run_id) return;
-    const workspacePath = workspace || changes.changes[0]?.path?.replace(/[\\/][^\\/]+$/, "");
-    if (!workspacePath) {
-      setError("set the workspace path before undoing");
+    if (!workspace) {
+      showError("Choose the project folder first.");
       return;
     }
-    if (!window.confirm(`Restore ${changes.changes.length} file(s) from run ${changes.run_id}?`)) {
-      return;
-    }
-    try {
-      await api(connection, "/v1/undo", {
-        method: "POST",
-        body: JSON.stringify({
-          run_id: changes.run_id,
-          workspace: workspacePath,
-          confirm: true,
-        }),
-      });
-      await loadDiff();
-      setNotice(`undo applied for ${changes.run_id}`);
-    } catch (caught) {
-      setError(errorText(caught));
-    }
-  }, [changes, connection, loadDiff, workspace]);
+    const yes = await confirm({
+      title: `Restore ${count(changes.changes.length, "file")}?`,
+      description: "Edited files go back to how they were before the run, and new files are removed. Files changed since then are left alone.",
+      confirmLabel: "Restore",
+      danger: true,
+    });
+    if (!yes) return;
+    await attempt("undo", async () => {
+      await post("/v1/undo", { run_id: changes.run_id, workspace, confirm: true });
+      success("Files restored");
+    });
+    await loadChanges();
+  }
+
+  const saveProvider = () =>
+    attempt("provider", async () => {
+      await post(
+        "/v1/providers",
+        Object.fromEntries(
+          Object.entries(providerDraft)
+            .map(([key, value]) => [key, value.trim()])
+            .filter(([, value]) => value),
+        ),
+      );
+      setProviderDraft(EMPTY_PROVIDER);
+      success("Provider saved");
+      await refresh(connection);
+    });
+
+  const discoverModels = () =>
+    attempt("discover", async () => {
+      const result = await post<{ added: string[]; errors: string[] }>("/v1/models/discover", {});
+      success(`${count(result.added.length, "new model")} found`);
+      if (result.errors.length) showError(result.errors.join("; "));
+      await refresh(connection);
+    });
+
+  const setBinding = (path: string, body: unknown) =>
+    attempt(path, async () => {
+      await post(path, body);
+      await refresh(connection);
+    });
 
   const models = status?.models ?? [];
-  const visibleSessions = useMemo(() => sessions, [sessions]);
-  const activePlan = selectedPlan ?? plans[0] ?? null;
+  const modelOptions = models.map((item) => {
+    const key = `${item.provider}/${item.id}`;
+    return { value: key, label: key };
+  });
+  const profileNames = Object.keys(agents).sort();
+  const plan = selectedPlan ?? plans[0] ?? null;
+  const totals = metrics?.summary;
+  const providerForm = (key: keyof typeof EMPTY_PROVIDER) => ({
+    value: providerDraft[key],
+    onValueChange: (value: string) => setProviderDraft((now) => ({ ...now, [key]: value })),
+  });
 
   return (
     <div className="shell">
-      <aside className="rail">
+      <aside className="sidebar">
         <div className="brand">
-          <span className="brand-mark"><LogoMark /></span>
-          <div>
-            <strong>TechVerse Agent</strong>
-            <small>engineering harness</small>
-          </div>
+          <Logo />
+          TechVerse Agent
         </div>
-        <nav>
-          {SCREENS.map((item) => (
-            <button
-              key={item.id}
-              className={screen === item.id ? "nav active" : "nav"}
-              onClick={() => setScreen(item.id)}
-            >
-              <span>{item.label}</span>
-              <kbd>{item.key}</kbd>
-            </button>
+        <nav aria-label="Main">
+          {(["Work", "Set up"] as const).map((group) => (
+            <div key={group} className="nav-group">
+              <span className="nav-heading">{group}</span>
+              {(Object.keys(SCREENS) as Screen[])
+                .filter((id) => SCREENS[id].group === group)
+                .map((id) => {
+                  const { label, icon: Icon } = SCREENS[id];
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="nav-item"
+                      title={label}
+                      aria-current={screen === id ? "page" : undefined}
+                      onClick={() => go(id)}
+                    >
+                      <Icon size={16} aria-hidden="true" />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+            </div>
           ))}
         </nav>
-        <div className="rail-foot">
-          <span className={status ? "dot ok" : "dot bad"} />
-          <span>{status ? `API v${status.version}` : "API offline"}</span>
-          <button className="link" onClick={() => setScreen("settings")}>
-            settings
-          </button>
-          <button
-            className="link"
-            onClick={() => {
-              if (status) void refresh();
-              else void connect(connection);
-            }}
-          >
-            {status ? "refresh" : "reconnect"}
-          </button>
+        <div className="sidebar-foot">
+          <span className={status ? "dot dot-on" : "dot"} />
+          <span className="grow">{status ? `Connected, ${status.version}` : "Not connected"}</span>
+          <ThemeToggle />
         </div>
       </aside>
 
       <main className="main">
         <header className="topbar">
-          <div>
-            <h1>{SCREENS.find((item) => item.id === screen)?.label}</h1>
-            <p className="muted">
-              {status
-                ? `${status.models.length} models · ${status.providers.length} providers · ${status.default_profile} · ${Object.keys(rolesInfo?.roles ?? {}).length} role pins`
-                : "not connected to the local agent API"}
-            </p>
-          </div>
-          <div className="top-actions">
-            {busy && <span className="pulse">working…</span>}
-            {error && <span className="error-inline">{error}</span>}
-            {notice && <span className="muted">{notice}</span>}
-            <div className="project-picker" title={workspace || "Choose a project folder"}>
-              <span className="project-label">Project</span>
-              <input
-                className="workspace"
-                aria-label="Project folder"
-                placeholder="choose a folder"
-                value={workspace}
-                onChange={(event) => setWorkspace(event.target.value)}
-              />
-              <button onClick={() => void pickProjectFolder()}>Open folder…</button>
-            </div>
+          <h1>{SCREENS[screen].label}</h1>
+          <div className="project">
+            <Input
+              ref={projectInput}
+              size="sm"
+              aria-label="Project folder"
+              placeholder="Path of your project folder"
+              title={workspace}
+              value={workspace}
+              onValueChange={setWorkspace}
+              onBlur={() => workspace.trim() && chooseProject(workspace.trim())}
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              startIcon={<FolderOpen size={15} />}
+              onClick={() => void pickProject()}
+            >
+              Open folder
+            </Button>
           </div>
         </header>
 
-        {screen === "home" && (
-          <section className="grid">
-            <div className="card span2">
-              <h2>Runtime</h2>
-              <div className="facts">
-                <div>
-                  <span>models</span>
-                  <strong>{models.length}</strong>
+        {offline && (
+          <Alert
+            className="banner"
+            variant="danger"
+            title="Not connected"
+            description={offline}
+            actions={
+              <Button size="sm" variant="secondary" onClick={() => void refresh(connection)}>
+                Reconnect
+              </Button>
+            }
+          />
+        )}
+
+        {screen === "chat" && (
+          <section className="chat">
+            <div className="transcript">
+              {openSession && (
+                <div className="note">
+                  <History size={14} aria-hidden="true" /> Continuing “{lastTask(openSession)}”
+                  <Button size="xs" variant="ghost" onClick={() => setOpenSession(null)}>
+                    Start fresh
+                  </Button>
                 </div>
-                <div>
-                  <span>sessions</span>
-                  <strong>{sessions.length}</strong>
+              )}
+              {!asked && (
+                <EmptyState
+                  title="What should the agent do?"
+                  description={
+                    workspace
+                      ? `It will read ${baseName(workspace)}, make the change and check its work.`
+                      : "Open a project folder, then describe a change, a bug or a question."
+                  }
+                />
+              )}
+              {asked && <div className="bubble">{asked}</div>}
+              {(live.tools.length > 0 || running) && (
+                <div className="steps">
+                  {running && <Spinner size="xs" decorative />}
+                  {live.tools.length > 0 ? live.tools.map(sentence).join(", ") : "Thinking"}
                 </div>
-                <div>
-                  <span>plans</span>
-                  <strong>{plans.length}</strong>
+              )}
+              {(run?.answer || live.text) && <Markdown>{run?.answer || live.text}</Markdown>}
+              {run && !run.answer && !run.error && <Empty>The agent finished without an answer.</Empty>}
+              {(runError || run?.error) && (
+                <Alert variant="danger" description={runError || run?.error} />
+              )}
+              {run?.warnings.map((warning) => (
+                <Alert key={warning} variant="warning" description={warning} />
+              ))}
+              {run?.verification.map((check) => (
+                <Alert
+                  key={check.command}
+                  variant={check.success ? "success" : "danger"}
+                  title={<code>{check.command}</code>}
+                  description={check.success ? "Passed" : <pre>{check.output}</pre>}
+                />
+              ))}
+              {run && (
+                <div className="run-facts">
+                  <StatusBadge value={run.status} />
+                  <span>{`${run.provider}/${run.model}`}</span>
+                  <span>{number.format(run.usage.input_tokens + run.usage.output_tokens)} tokens</span>
+                  <span>{count(run.tool_calls, "tool call")}</span>
                 </div>
-                <div>
-                  <span>runs</span>
-                  <strong>{metrics?.summary?.runs ?? 0}</strong>
-                </div>
-                <div>
-                  <span>tokens</span>
-                  <strong>
-                    {metrics?.summary
-                      ? `${metrics.summary.input_tokens + metrics.summary.output_tokens}`
-                      : "—"}
-                  </strong>
-                </div>
-              </div>
-            </div>
-            <div className="card">
-              <h2>Active plan</h2>
-              {activePlan ? (
-                <>
-                  <p>{activePlan.goal}</p>
-                  <p className="muted">
-                    {activePlan.tasks.filter((t) => t.status === "completed").length}/
-                    {activePlan.tasks.length} tasks · rev {activePlan.revision}
-                  </p>
-                  <button className="primary" onClick={() => setScreen("plan")}>
-                    open tasks
-                  </button>
-                </>
-              ) : (
-                <p className="muted">No durable plan yet.</p>
               )}
             </div>
-            <div className="card">
-              <h2>Integrations</h2>
-              <ul className="list">
-                {(status?.integrations ?? []).map((item) => (
-                  <li key={item.name}>
-                    <span className={item.available ? "dot ok" : "dot bad"} />
-                    <span>{item.name}</span>
-                    <span className="muted">{item.available ? "ready" : item.detail}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div className="card">
-              <div className="card-head">
-                <h2>Projects</h2>
-                <button className="link" onClick={() => void pickProjectFolder()}>
-                  open folder…
-                </button>
-              </div>
-              <p className="muted current-project" title={workspace}>
-                {workspace ? baseName(workspace) : "No project folder selected"}
-              </p>
-              <ul className="list">
-                {recentProjects.slice(0, 5).map((path) => (
-                  <li key={path} className={path === workspace ? "project-row active" : "project-row"}>
-                    <button className="link project-path" title={path} onClick={() => setWorkspace(path)}>
-                      {baseName(path)}
-                    </button>
-                    <span className="muted">{path}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div className="card">
-              <h2>Models</h2>
-              <ul className="list">
-                {models.slice(0, 8).map((item) => (
-                  <li key={`${item.provider}/${item.id}`}>
-                    <span>{item.id}</span>
-                    <span className="muted">
-                      {item.provider} · {item.local ? "local" : "cloud"} ·{" "}
-                      {Math.round(item.context_window / 1000)}k
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div className="card">
-              <div className="card-head">
-                <h2>Providers</h2>
-                <button className="link" onClick={() => setScreen("providers")}>
-                  manage
-                </button>
-              </div>
-              <ul className="list">
-                {providerRows.map((item) => (
-                  <li key={item.name}>
-                    <span className={item.enabled ? "dot ok" : "dot bad"} />
-                    <span>{item.name}</span>
-                    <span className="muted">
-                      {item.kind} · {item.model_count} model{item.model_count === 1 ? "" : "s"}
-                    </span>
-                  </li>
-                ))}
-                {providerRows.length === 0 && (
-                  <li className="muted">No providers configured. Add one in Providers.</li>
+            <div className="composer">
+              {status && status.allow_writes === false && (
+                <p className="hint">
+                  Read-only: the agent can look but not change files. Start it with{" "}
+                  <code>tv serve --allow-writes</code> to let it edit.
+                </p>
+              )}
+              <Textarea
+                aria-label="Task"
+                minRows={3}
+                autoResize
+                maxRows={10}
+                value={task}
+                onValueChange={setTask}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                    event.preventDefault();
+                    void startRun();
+                  }
+                }}
+                placeholder="Fix the failing login test"
+              />
+              <div className="composer-row">
+                <Select
+                  size="sm"
+                  aria-label="Agent"
+                  value={profile}
+                  onValueChange={setProfile}
+                  options={(profileNames.length ? profileNames : [profile]).map((name) => ({
+                    value: name,
+                    label: sentence(name),
+                  }))}
+                />
+                <Select
+                  size="sm"
+                  aria-label="Mode"
+                  value={mode}
+                  onValueChange={setMode}
+                  options={MODES}
+                />
+                <Select
+                  size="sm"
+                  aria-label="Model"
+                  value={model}
+                  onValueChange={setModel}
+                  options={[{ value: "", label: "Best model for the task" }, ...modelOptions]}
+                />
+                <span className="grow" />
+                {running ? (
+                  <Button size="sm" variant="danger" onClick={() => abort.current?.abort()}>
+                    Stop
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    title="Ctrl + Enter"
+                    disabled={!task.trim() || !status}
+                    onClick={() => void startRun()}
+                  >
+                    Run
+                  </Button>
                 )}
-              </ul>
-            </div>
-            <div className="card">
-              <div className="card-head">
-                <h2>Model roles</h2>
-                <button className="link" onClick={() => setScreen("routing")}>
-                  configure
-                </button>
               </div>
-              <ul className="list">
-                {["planner", "thinking", "coder", "default", "reviewer", "fast"].map((role) => (
-                  <li key={role}>
-                    <span>{role}</span>
-                    <span className="muted">
-                      {rolesInfo?.effective?.[role] ?? rolesInfo?.roles?.[role] ?? "auto"}
-                    </span>
-                  </li>
-                ))}
-              </ul>
             </div>
           </section>
         )}
 
-        {screen === "chat" && (
-          <section className="workspace-grid">
-            <div className="chat-pane">
-              <div className="transcript">
-                {selectedSession && !run && (
-                  <div className="session-note">
-                    continuing session {selectedSession.id.slice(0, 8)} ·{" "}
-                    <button className="link" onClick={() => setSelectedSession(null)}>
-                      new session
-                    </button>
-                  </div>
-                )}
-                {run ? (
-                  <>
-                    <article className="msg assistant">
-                      <header>
-                        agent · {run.provider}/{run.model}{" "}
-                        <StatusBadge value={run.status} />
-                      </header>
-                      <Markdownish text={run.answer || "(empty answer)"} />
-                      {run.warnings.length > 0 && (
-                        <ul className="warn-list">
-                          {run.warnings.map((warning) => (
-                            <li key={warning}>{warning}</li>
-                          ))}
-                        </ul>
-                      )}
-                      {run.verification.length > 0 && (
-                        <div className="verify">
-                          {run.verification.map((item) => (
-                            <div key={item.command}>
-                              <span className={item.success ? "dot ok" : "dot bad"} />
-                              <code>{item.command}</code>
-                              {!item.success && <pre>{item.output}</pre>}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </article>
-                  </>
-                ) : live.deltas ? (
-                  <article className="msg assistant">
-                    <header>agent · streaming</header>
-                    <Markdownish text={live.deltas} />
-                  </article>
-                ) : (
-                  <div className="empty">
-                    <h2>Engineering workspace</h2>
-                    <p className="muted">
-                      Describe a task. The agent inspects, plans, edits and verifies
-                      through the same runtime as the CLI and TUI.
-                    </p>
-                  </div>
-                )}
-                {live.tools.length > 0 && (
-                  <div className="tool-strip">
-                    {live.tools.map((name, index) => (
-                      <span key={`${name}-${index}`}>{name}</span>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="composer">
-                <textarea
-                  value={task}
-                  onChange={(event) => setTask(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                      event.preventDefault();
-                      void startRun();
-                    }
-                  }}
-                  placeholder="Implement the upgrade, fix the failure, or ask for a review…"
-                />
-                <div className="composer-row">
-                  <select value={profile} onChange={(event) => setProfile(event.target.value)}>
-                    {(profiles.length > 0 ? profiles : PROFILES).map((name) => (
-                      <option key={name} value={name}>
-                        {name}
-                      </option>
-                    ))}
-                  </select>
-                  <select value={mode} onChange={(event) => setMode(event.target.value)}>
-                    <option value="autonomous">build</option>
-                    <option value="plan">plan</option>
-                    <option value="review">review</option>
-                    <option value="research">research</option>
-                    <option value="local-efficient">local-efficient</option>
-                  </select>
-                  <select value={model} onChange={(event) => setModel(event.target.value)}>
-                    <option value="">auto routing</option>
-                    {models.map((item) => (
-                      <option key={`${item.provider}/${item.id}`} value={`${item.provider}/${item.id}`}>
-                        {item.provider}/{item.id}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    className="primary"
-                    disabled={busy || !task.trim()}
-                    onClick={() => void startRun()}
-                  >
-                    {busy ? "running…" : "run ⌘↵"}
-                  </button>
-                  {busy && (
-                    <button
-                      className="danger"
-                      onClick={() => abort.current?.abort()}
-                    >
-                      cancel
-                    </button>
-                  )}
-                </div>
-              </div>
+        {screen === "home" && (
+          <section className="page">
+            <div className="stats">
+              <StatCard label="Runs" value={number.format(totals?.runs ?? 0)} />
+              <StatCard
+                label="Tokens"
+                value={number.format((totals?.input_tokens ?? 0) + (totals?.output_tokens ?? 0))}
+              />
+              <StatCard label="Cost" value={`$${(totals?.cost_usd ?? 0).toFixed(2)}`} />
+              <StatCard label="Models" value={models.length} />
             </div>
-            <aside className="inspector">
-              <h3>Run</h3>
-              <dl>
-                <dt>status</dt>
-                <dd>{run?.status ?? (busy ? "running" : "idle")}</dd>
-                <dt>states</dt>
-                <dd>{run?.states.join(" → ") || "—"}</dd>
-                <dt>iterations</dt>
-                <dd>{run?.iterations ?? 0}</dd>
-                <dt>tools</dt>
-                <dd>{run?.tool_calls ?? 0}</dd>
-                <dt>context</dt>
-                <dd>
-                  {run ? `${run.context.used_tokens}/${run.context.budget_tokens}` : "—"}
-                </dd>
-                <dt>tokens</dt>
-                <dd>
-                  {run ? `${run.usage.input_tokens} in / ${run.usage.output_tokens} out` : "—"}
-                </dd>
-              </dl>
-              {run?.tool_names.length ? (
-                <>
-                  <h3>Tool calls</h3>
-                  <ul className="list tight">
-                    {run.tool_names.map((name, index) => (
-                      <li key={`${name}-${index}`}>{name}</li>
-                    ))}
-                  </ul>
-                </>
-              ) : null}
-            </aside>
+            <div className="columns">
+              <Card title="Recent projects">
+                {recentProjects.length === 0 && <Empty>Open a folder to start.</Empty>}
+                <List variant="plain">
+                  {recentProjects.slice(0, 5).map((path) => (
+                    <List.Item
+                      key={path}
+                      interactive
+                      selected={path === workspace}
+                      onSelect={() => chooseProject(path)}
+                    >
+                      <strong>{baseName(path)}</strong>
+                      <span className="sub">{path}</span>
+                    </List.Item>
+                  ))}
+                </List>
+              </Card>
+              <Card title="Recent sessions">
+                {sessions.length === 0 && <Empty>Your tasks will show up here.</Empty>}
+                <List variant="plain">
+                  {sessions.slice(0, 5).map((session) => (
+                    <List.Item
+                      key={session.id}
+                      interactive
+                      onSelect={() => {
+                        setOpenSession(session);
+                        go("sessions");
+                      }}
+                      trailing={<StatusBadge value={session.status} />}
+                    >
+                      {lastTask(session)}
+                    </List.Item>
+                  ))}
+                </List>
+              </Card>
+              <Card title="Connected tools">
+                <List variant="plain">
+                  {(status?.integrations ?? []).map((item) => (
+                    <List.Item
+                      key={item.name}
+                      trailing={
+                        <Badge size="sm" variant={item.available ? "success" : "neutral"}>
+                          {item.available ? "Ready" : "Not found"}
+                        </Badge>
+                      }
+                    >
+                      {item.name}
+                      {!item.available && <span className="sub">{item.detail}</span>}
+                    </List.Item>
+                  ))}
+                </List>
+              </Card>
+            </div>
           </section>
         )}
 
         {screen === "sessions" && (
           <section className="split">
-            <div className="card list-card">
-              <div className="card-head">
-                <h2>Sessions</h2>
-                <div className="inline">
-                  <input
-                    placeholder="search transcripts"
-                    value={sessionFilter}
-                    onChange={(event) => setSessionFilter(event.target.value)}
-                  />
-                  <button onClick={() => void searchSessions()}>search</button>
-                </div>
-              </div>
-              <ul className="list selectable">
-                {visibleSessions.map((session) => (
-                  <li
+            <Card
+              title="Sessions"
+              actions={
+                <SearchInput
+                  size="sm"
+                  aria-label="Search sessions"
+                  placeholder="Search"
+                  value={sessionQuery}
+                  onValueChange={setSessionQuery}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter") return;
+                    void attempt("sessions", async () => {
+                      const query = new URLSearchParams({ limit: "30" });
+                      if (sessionQuery.trim()) query.set("query", sessionQuery.trim());
+                      setSessions(
+                        (await api<{ sessions: Session[] }>(connection, `/v1/sessions?${query}`))
+                          .sessions,
+                      );
+                    });
+                  }}
+                />
+              }
+            >
+              {sessions.length === 0 && <Empty>No sessions found.</Empty>}
+              <List variant="plain">
+                {sessions.map((session) => (
+                  <List.Item
                     key={session.id}
-                    className={selectedSession?.id === session.id ? "selected" : ""}
-                    onClick={() => void openSession(session.id)}
+                    interactive
+                    selected={openSession?.id === session.id}
+                    onSelect={() => setOpenSession(session)}
+                    trailing={<StatusBadge value={session.status} />}
                   >
-                    <code>{session.id.slice(0, 8)}</code>
-                    <StatusBadge value={session.status} />
-                    <span className="muted">{session.profile}</span>
-                    <span>{lastUserTask(session)}</span>
-                  </li>
+                    {lastTask(session)}
+                    <span className="sub">
+                      {baseName(session.workspace)}, {new Date(session.updated_at).toLocaleString()}
+                    </span>
+                  </List.Item>
                 ))}
-                {visibleSessions.length === 0 && (
-                  <li className="muted">No sessions for this workspace.</li>
-                )}
-              </ul>
-            </div>
-            <div className="card transcript-card">
-              <div className="card-head">
-                <h2>{selectedSession ? `Transcript ${selectedSession.id.slice(0, 8)}` : "Transcript"}</h2>
-                {selectedSession && (
-                  <button
-                    className="primary"
+              </List>
+            </Card>
+            <Card
+              title={openSession ? lastTask(openSession) : "Conversation"}
+              actions={
+                openSession && (
+                  <Button
+                    size="sm"
                     onClick={() => {
-                      setScreen("chat");
+                      chooseProject(plainPath(openSession.workspace));
+                      setAsked("");
+                      setRun(null);
+                      go("chat");
                     }}
                   >
-                    continue in workspace
-                  </button>
-                )}
+                    Continue
+                  </Button>
+                )
+              }
+            >
+              {!openSession && <Empty>Choose a session to read it.</Empty>}
+              <div className="messages">
+                {openSession?.messages
+                  .filter((message) => message.role !== "system" && message.content.trim())
+                  .map((message, index) =>
+                    message.role === "user" ? (
+                      <div key={index} className="bubble">
+                        {message.content}
+                      </div>
+                    ) : message.role === "assistant" ? (
+                      <Markdown key={index}>{message.content}</Markdown>
+                    ) : (
+                      <Collapsible key={index}>
+                        <Collapsible.Trigger>Tool result</Collapsible.Trigger>
+                        <Collapsible.Content>
+                          <pre className="output">{message.content}</pre>
+                        </Collapsible.Content>
+                      </Collapsible>
+                    ),
+                  )}
               </div>
-              {selectedSession ? (
-                <div className="transcript scroll">
-                  {selectedSession.messages.map((message, index) => (
-                    <article key={index} className={`msg ${message.role}`}>
-                      <header>{message.role}</header>
-                      <pre className="answer">{message.content}</pre>
-                    </article>
-                  ))}
-                </div>
-              ) : (
-                <p className="muted">Select a session.</p>
-              )}
-            </div>
+            </Card>
           </section>
         )}
 
         {screen === "plan" && (
           <section className="split">
-            <div className="card list-card">
-              <h2>Plans</h2>
-              <ul className="list selectable">
-                {plans.map((plan) => (
-                  <li
-                    key={plan.id}
-                    className={activePlan?.id === plan.id ? "selected" : ""}
-                    onClick={() => setSelectedPlan(plan)}
+            <Card title="Plans">
+              {plans.length === 0 && <Empty>The agent saves a plan here for larger tasks.</Empty>}
+              <List variant="plain">
+                {plans.map((item) => (
+                  <List.Item
+                    key={item.id}
+                    interactive
+                    selected={plan?.id === item.id}
+                    onSelect={() => setSelectedPlan(item)}
+                    trailing={<StatusBadge value={item.status} />}
                   >
-                    <StatusBadge value={plan.status} />
-                    <span>{plan.goal}</span>
-                    <span className="muted">rev {plan.revision}</span>
-                  </li>
+                    {item.goal}
+                  </List.Item>
                 ))}
-                {plans.length === 0 && <li className="muted">No durable plans.</li>}
-              </ul>
-            </div>
-            <div className="card">
-              {activePlan ? (
-                <>
-                  <div className="card-head">
-                    <h2>{activePlan.goal}</h2>
-                    <button
-                      className="link"
-                      onClick={() => void navigator.clipboard.writeText(activePlan.id)}
-                    >
-                      copy id
-                    </button>
-                  </div>
-                  <p className="muted">
-                    {activePlan.status} · revision {activePlan.revision} · session{" "}
-                    {activePlan.session_id.slice(0, 8)}
-                  </p>
-                  <ol className="tasks">
-                    {activePlan.tasks.map((item) => (
-                      <li key={item.id} className={item.status}>
-                        <StatusBadge value={item.status} />
-                        <div>
-                          <strong>{item.title}</strong>
-                          {item.description && <p>{item.description}</p>}
-                          {item.acceptance.length > 0 && (
-                            <ul className="acceptance">
-                              {item.acceptance.map((line) => (
-                                <li key={line}>{line}</li>
-                              ))}
-                            </ul>
-                          )}
-                          {item.notes && <p className="muted">note: {item.notes}</p>}
-                          <code>{item.id}</code>
-                        </div>
-                      </li>
-                    ))}
-                  </ol>
-                </>
-              ) : (
-                <p className="muted">Select a plan.</p>
-              )}
-            </div>
+              </List>
+            </Card>
+            <Card
+              title={plan?.goal ?? "Steps"}
+              description={
+                plan
+                  ? `${plan.tasks.filter((item) => item.status === "completed").length} of ${plan.tasks.length} done`
+                  : undefined
+              }
+              actions={plan && <CopyButton size="sm" variant="ghost" value={plan.id} label="Copy ID" />}
+            >
+              {!plan && <Empty>No plan selected.</Empty>}
+              <List variant="divided">
+                {plan?.tasks.map((item) => (
+                  <List.Item key={item.id} trailing={<StatusBadge value={item.status} />}>
+                    <strong>{item.title}</strong>
+                    {item.description && <span className="sub">{item.description}</span>}
+                    {item.acceptance.length > 0 && (
+                      <ul className="checks">
+                        {item.acceptance.map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {item.notes && <span className="sub">{item.notes}</span>}
+                  </List.Item>
+                ))}
+              </List>
+            </Card>
           </section>
         )}
 
         {screen === "changes" && (
-          <section className="grid">
-            <div className="card span2">
-              <div className="card-head">
-                <h2>Working tree diff</h2>
-                <div className="inline">
-                  <button className="primary" onClick={() => void loadDiff()}>
-                    refresh
-                  </button>
-                </div>
-              </div>
-              <p className="muted">
-                Read-only view. Use the reviewer profile in the workspace for findings.
-              </p>
-              <pre className="diff scroll">{diff || "No diff loaded. Click refresh."}</pre>
-            </div>
-            <div className="card span2">
-              <div className="card-head">
-                <h2>Recorded file changes</h2>
-                <div className="inline">
-                  <span className="muted">
-                    {changes.run_id ? `run ${changes.run_id.slice(0, 8)}` : "no run"}
-                  </span>
-                  <button
-                    className="danger"
-                    disabled={!changes.changes.length}
-                    onClick={() => void undoLatest()}
-                  >
-                    undo run
-                  </button>
-                </div>
-              </div>
-              <p className="muted">
-                File-tool writes are journaled with before-content. Undo refuses files
-                that changed after the run. Shell and Git operations are not journaled.
-              </p>
-              <ul className="list">
+          <section className="page">
+            <Card
+              title="Files changed by the last run"
+              description="Restoring skips files you changed afterwards. Changes made by commands are not listed."
+              actions={
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={!changes.changes.length || status?.allow_writes === false}
+                  onClick={() => void undoRun()}
+                >
+                  Restore files
+                </Button>
+              }
+            >
+              {changes.changes.length === 0 && <Empty>The agent has not changed files here.</Empty>}
+              <List variant="plain">
                 {changes.changes.map((change) => (
-                  <li key={change.id}>
-                    <code>{change.kind}</code>
-                    <span>{change.path}</span>
-                    <span className={change.before_exists ? "badge ok" : "badge warn"}>
-                      {change.before_exists ? "restore" : "delete"}
-                    </span>
-                  </li>
+                  <List.Item
+                    key={change.id}
+                    trailing={<Badge size="sm">{change.before_exists ? "Edited" : "New"}</Badge>}
+                  >
+                    <code>{plainPath(change.path)}</code>
+                  </List.Item>
                 ))}
-                {changes.changes.length === 0 && (
-                  <li className="muted">No journaled file changes for this workspace.</li>
-                )}
-              </ul>
-            </div>
+              </List>
+            </Card>
+            <Card
+              title="Uncommitted changes"
+              actions={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={working === "changes"}
+                  onClick={() => void loadChanges()}
+                >
+                  Refresh
+                </Button>
+              }
+            >
+              {diff ? (
+                <CodeBlock code={diff} language="diff" maxHeight="60vh" />
+              ) : (
+                <Empty>No uncommitted edits. New files show up once Git tracks them.</Empty>
+              )}
+            </Card>
           </section>
         )}
 
         {screen === "replay" && (
           <section className="split">
-            <div className="card list-card">
-              <div className="card-head">
-                <h2>Local recordings</h2>
-                <button onClick={() => void loadReplay()}>refresh</button>
-              </div>
-              <ul className="list selectable">
+            <Card title="Recordings">
+              {recordings.length === 0 && <Empty>Every run is recorded here.</Empty>}
+              <List variant="plain">
                 {recordings.map((item) => (
-                  <li
+                  <List.Item
                     key={item.run_id}
-                    className={replayRun === item.run_id ? "selected" : ""}
-                    onClick={() => void openReplay(item.run_id)}
+                    interactive
+                    selected={replay?.run_id === item.run_id}
+                    onSelect={() =>
+                      void attempt("replay", async () => {
+                        setReplay(await api(connection, `/v1/replay/${item.run_id}`));
+                      })
+                    }
+                    trailing={<span className="sub">{count(item.events, "event")}</span>}
                   >
-                    <code>{item.run_id.slice(0, 8)}</code>
-                    <span>{new Date(item.modified_unix * 1000).toLocaleString()}</span>
-                    <span className="muted">{item.events} events</span>
-                  </li>
+                    {new Date(item.modified_unix * 1000).toLocaleString()}
+                  </List.Item>
                 ))}
-                {recordings.length === 0 && (
-                  <li className="muted">No local recordings yet.</li>
-                )}
-              </ul>
-            </div>
-            <div className="card transcript-card">
-              <div className="card-head">
-                <h2>{replayRun ? `Timeline ${replayRun.slice(0, 8)}` : "Timeline"}</h2>
-                <span className="muted">{replayEvents.length} events</span>
-              </div>
-              <div className="timeline scroll">
-                {replayEvents.map((event, index) => (
-                  <div className="timeline-row" key={index}>
-                    <span className="seq">{String(event.seq ?? index + 1).padStart(4, "0")}</span>
-                    <span className="kind">{String(event.type ?? "event")}</span>
-                    <code>{JSON.stringify(stripEvent(event))}</code>
+              </List>
+            </Card>
+            <Card title="What happened">
+              {!replay && <Empty>Choose a recording.</Empty>}
+              <div className="events">
+                {replay?.events.map((event, index) => (
+                  <div key={index} className="event">
+                    <span>{sentence(String(event.type ?? "event").replace(/^tv\./, ""))}</span>
+                    <code>{eventDetail(event)}</code>
                   </div>
                 ))}
-                {replayEvents.length === 0 && (
-                  <p className="muted">Select a recording to inspect its event timeline.</p>
-                )}
               </div>
-            </div>
+            </Card>
           </section>
         )}
 
         {screen === "metrics" && (
-          <section className="grid">
-            <div className="card span2">
-              <h2>Totals</h2>
-              <div className="facts">
-                <div>
-                  <span>runs</span>
-                  <strong>{metrics?.summary?.runs ?? 0}</strong>
-                </div>
-                <div>
-                  <span>input</span>
-                  <strong>{metrics?.summary?.input_tokens ?? 0}</strong>
-                </div>
-                <div>
-                  <span>output</span>
-                  <strong>{metrics?.summary?.output_tokens ?? 0}</strong>
-                </div>
-                <div>
-                  <span>cost</span>
-                  <strong>${(metrics?.summary?.cost_usd ?? 0).toFixed(4)}</strong>
-                </div>
-                <div>
-                  <span>schema</span>
-                  <strong>v{metrics?.schema_version ?? "—"}</strong>
-                </div>
-              </div>
+          <section className="page">
+            <div className="stats">
+              <StatCard label="Runs" value={number.format(totals?.runs ?? 0)} />
+              <StatCard label="Tokens read" value={number.format(totals?.input_tokens ?? 0)} />
+              <StatCard label="Tokens written" value={number.format(totals?.output_tokens ?? 0)} />
+              <StatCard label="Cost" value={`$${(totals?.cost_usd ?? 0).toFixed(4)}`} />
             </div>
-            <div className="card span2">
-              <h2>By model</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>model</th>
-                    <th>provider</th>
-                    <th>runs</th>
-                    <th>input</th>
-                    <th>output</th>
-                    <th>cost</th>
-                  </tr>
-                </thead>
-                <tbody>
+            <Card title="By model">
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>Model</Table.Head>
+                    <Table.Head>Provider</Table.Head>
+                    <Table.Head align="end">Runs</Table.Head>
+                    <Table.Head align="end">Read</Table.Head>
+                    <Table.Head align="end">Written</Table.Head>
+                    <Table.Head align="end">Cost</Table.Head>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
                   {(metrics?.models ?? []).map((row) => (
-                    <tr key={`${row.provider}/${row.model}`}>
-                      <td>{row.model}</td>
-                      <td>{row.provider}</td>
-                      <td>{row.runs}</td>
-                      <td>{row.input_tokens}</td>
-                      <td>{row.output_tokens}</td>
-                      <td>${row.cost_usd.toFixed(4)}</td>
-                    </tr>
+                    <Table.Row key={`${row.provider}/${row.model}`}>
+                      <Table.Cell>{row.model}</Table.Cell>
+                      <Table.Cell>{row.provider}</Table.Cell>
+                      <Table.Cell align="end">{number.format(row.runs)}</Table.Cell>
+                      <Table.Cell align="end">{number.format(row.input_tokens)}</Table.Cell>
+                      <Table.Cell align="end">{number.format(row.output_tokens)}</Table.Cell>
+                      <Table.Cell align="end">${row.cost_usd.toFixed(4)}</Table.Cell>
+                    </Table.Row>
                   ))}
-                  {(metrics?.models ?? []).length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="muted">
-                        No recorded runs yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        )}
-
-        {screen === "catalog" && (
-          <section className="grid">
-            <div className="card">
-              <h2>Agents</h2>
-              <ul className="list">
-                {profiles.map((name) => {
-                  const info = agentInfo[name];
-                  return (
-                    <li key={name}>
-                      <code>{name}</code>
-                      <span className="muted">{info?.mode ?? "autonomous"}</span>
-                      <span className="muted">{info?.tools?.length ?? 0} tools</span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-            <div className="card">
-              <h2>Skills ({skills.length})</h2>
-              <ul className="list">
-                {skills.map((skill) => (
-                  <li key={skill.name}>
-                    <span>{skill.name}</span>
-                    <span className="muted">{skill.description}</span>
-                  </li>
-                ))}
-                {skills.length === 0 && <li className="muted">No skills installed.</li>}
-              </ul>
-            </div>
-            <div className="card">
-              <h2>MCP servers</h2>
-              <ul className="list">
-                {mcpServers.map((server) => (
-                  <li key={server.name}>
-                    <span className={server.enabled ? "dot ok" : "dot bad"} />
-                    <span>{server.name}</span>
-                    <span className="muted">
-                      {server.transport}
-                      {server.command ? ` · ${server.command}` : server.url ? ` · ${server.url}` : ""}
-                    </span>
-                  </li>
-                ))}
-                {mcpServers.length === 0 && (
-                  <li className="muted">No MCP servers configured (plugins appear here).</li>
-                )}
-              </ul>
-            </div>
-            <div className="card span2">
-              <div className="card-head">
-                <h2>Memory</h2>
-                <div className="inline">
-                  <input
-                    placeholder="search project memory"
-                    value={memoryQuery}
-                    onChange={(event) => setMemoryQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void searchMemory();
-                    }}
-                  />
-                  <button onClick={() => void searchMemory()}>search</button>
-                </div>
-              </div>
-              <ul className="list">
-                {memoryRecords.map((record) => (
-                  <li key={record.id}>
-                    <span className="badge muted">{record.kind}</span>
-                    <span>{record.content}</span>
-                    <span className="muted">{record.confidence.toFixed(2)}</span>
-                  </li>
-                ))}
-                {memoryRecords.length === 0 && <li className="muted">No memory records.</li>}
-              </ul>
-            </div>
-          </section>
-        )}
-
-        {screen === "tools" && (
-          <section className="grid">
-            {tools.map((tool) => (
-              <article key={tool.name} className="card">
-                <h2>{tool.name}</h2>
-                <p>{tool.description}</p>
-                <details>
-                  <summary>schema</summary>
-                  <pre>{JSON.stringify(tool.parameters, null, 2)}</pre>
-                </details>
-              </article>
-            ))}
+                </Table.Body>
+              </Table>
+              {(metrics?.models ?? []).length === 0 && <Empty>No runs yet.</Empty>}
+            </Card>
           </section>
         )}
 
         {screen === "providers" && (
-          <section className="grid">
-            <div className="card span2">
-              <div className="card-head">
-                <h2>Configured providers</h2>
-                <div className="inline">
-                  <button onClick={() => void refresh()}>refresh</button>
-                  <button className="primary" disabled={busy} onClick={() => void discoverProviderModels()}>
-                    {busy ? "discovering…" : "discover models"}
-                  </button>
-                </div>
-              </div>
-              <table>
-                <thead>
-                  <tr>
-                    <th>name</th>
-                    <th>kind</th>
-                    <th>endpoint</th>
-                    <th>credential</th>
-                    <th>models</th>
-                    <th>state</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {providerRows.map((item) => (
-                    <tr key={item.name}>
-                      <td>{item.name}</td>
-                      <td>{item.kind}</td>
-                      <td>{item.base_url}</td>
-                      <td>
-                        {item.api_key_env
-                          ? `${item.api_key_env}: ${item.key_present ? "set" : "missing"}`
-                          : "none"}
-                      </td>
-                      <td title={item.models.join("\n")}>{item.model_count}</td>
-                      <td>
-                        <span className={`badge ${item.enabled ? "ok" : "bad"}`}>
-                          {item.enabled ? "enabled" : "disabled"}
-                        </span>
-                      </td>
-                    </tr>
+          <section className="page">
+            <Card
+              title="Your providers"
+             
+              actions={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={working === "discover"}
+                  onClick={() => void discoverModels()}
+                >
+                  Find models
+                </Button>
+              }
+            >
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>Name</Table.Head>
+                    <Table.Head>Address</Table.Head>
+                    <Table.Head>Key</Table.Head>
+                    <Table.Head align="end">Models</Table.Head>
+                    <Table.Head>Status</Table.Head>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {providers.providers.map((item) => (
+                    <Table.Row key={item.name}>
+                      <Table.Cell>{item.name}</Table.Cell>
+                      <Table.Cell>{item.base_url}</Table.Cell>
+                      <Table.Cell>
+                        {item.api_key_env && item.kind !== "ollama"
+                          ? `${item.api_key_env}${item.key_present ? "" : " (not set)"}`
+                          : "Not needed"}
+                      </Table.Cell>
+                      <Table.Cell align="end">{item.model_count}</Table.Cell>
+                      <Table.Cell>
+                        <Badge size="sm" variant={item.enabled ? "success" : "neutral"}>
+                          {item.enabled ? "On" : "Off"}
+                        </Badge>
+                      </Table.Cell>
+                    </Table.Row>
                   ))}
-                </tbody>
-              </table>
-              {providerRows.length === 0 && <p className="muted">No providers configured yet.</p>}
-            </div>
-
-            <div className="card">
-              <h2>Add or update provider</h2>
-              <div className="form-stack">
-                <label>
-                  Preset
-                  <select
+                </Table.Body>
+              </Table>
+              {providers.providers.length === 0 && <Empty>Add a provider below to get models.</Empty>}
+            </Card>
+            <Card
+              title="Add a provider"
+              description="Ollama, LM Studio and vLLM run on this computer and need no key."
+              footer={
+                <Button
+                  size="sm"
+                  loading={working === "provider"}
+                  disabled={!providerDraft.preset && !providerDraft.name.trim()}
+                  onClick={() => void saveProvider()}
+                >
+                  Save provider
+                </Button>
+              }
+            >
+              <div className="form">
+                <FormField label="Provider">
+                  <Select
                     value={providerDraft.preset}
-                    onChange={(event) => {
-                      const preset = providerPresets.find((item) => item.id === event.target.value);
-                      setProviderDraft({
-                        preset: event.target.value,
+                    onValueChange={(id) => {
+                      const preset = providers.presets.find((item) => item.id === id);
+                      setProviderDraft((now) => ({
+                        ...EMPTY_PROVIDER,
+                        preset: id,
                         name: preset?.id ?? "",
                         base_url: preset?.base_url ?? "",
                         api_key_env: preset?.api_key_env ?? "",
-                        api_key: "",
-                        model: providerDraft.model,
-                      });
+                        model: now.model,
+                      }));
                     }}
-                  >
-                    <option value="">custom / existing</option>
-                    {providerPresets.map((preset) => (
-                      <option key={preset.id} value={preset.id}>
-                        {preset.name} {preset.local ? "· local" : ""}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Name
-                  <input
-                    value={providerDraft.name}
-                    onChange={(event) => setProviderDraft({ ...providerDraft, name: event.target.value })}
-                    placeholder="openrouter"
+                    options={[
+                      { value: "", label: "Another provider" },
+                      ...providers.presets.map((item) => ({ value: item.id, label: item.name })),
+                    ]}
                   />
-                </label>
-                <label>
-                  Base URL
-                  <input
-                    value={providerDraft.base_url}
-                    onChange={(event) => setProviderDraft({ ...providerDraft, base_url: event.target.value })}
-                    placeholder="https://openrouter.ai/api/v1"
-                  />
-                </label>
-                <label>
-                  API key env var
-                  <input
-                    value={providerDraft.api_key_env}
-                    onChange={(event) => setProviderDraft({ ...providerDraft, api_key_env: event.target.value })}
-                    placeholder="OPENROUTER_API_KEY"
-                  />
-                </label>
-                <label>
-                  API key (optional, encrypted; needs TV_MASTER_KEY)
-                  <input
-                    type="password"
-                    value={providerDraft.api_key}
-                    onChange={(event) => setProviderDraft({ ...providerDraft, api_key: event.target.value })}
-                    placeholder="leave empty to use env var"
-                  />
-                </label>
-                <label>
-                  Seed model id (optional)
-                  <input
-                    value={providerDraft.model}
-                    onChange={(event) => setProviderDraft({ ...providerDraft, model: event.target.value })}
-                    placeholder="anthropic/claude-sonnet-4"
-                  />
-                </label>
-                <button
-                  className="primary"
-                  disabled={!providerDraft.preset && !providerDraft.name.trim()}
-                  onClick={() => void saveProviderFromDraft()}
+                </FormField>
+                <FormField label="Name">
+                  <Input {...providerForm("name")} placeholder="openrouter" />
+                </FormField>
+                <FormField label="Address">
+                  <Input {...providerForm("base_url")} placeholder="https://openrouter.ai/api/v1" />
+                </FormField>
+                <FormField label="Environment variable with the key">
+                  <Input {...providerForm("api_key_env")} placeholder="OPENROUTER_API_KEY" />
+                </FormField>
+                <FormField
+                  label="Or store a key"
+                  description="Saved encrypted. The agent must be started with TV_MASTER_KEY set."
                 >
-                  save provider
-                </button>
+                  <PasswordInput {...providerForm("api_key")} autoComplete="off" />
+                </FormField>
+                <FormField label="First model" description="Leave empty to use Find models.">
+                  <Input {...providerForm("model")} />
+                </FormField>
               </div>
-            </div>
-            <div className="card">
-              <h2>Notes</h2>
-              <p className="muted">
-                Presets fill the endpoint and key variable. Use <code>discover models</code> after
-                saving to merge every model advertised by enabled providers. Local providers
-                (Ollama, LM Studio, vLLM) need no key.
-              </p>
-              <p className="muted">
-                Existing CLI parity: <code>tv provider list</code>, <code>tv provider add</code>,{" "}
-                <code>tv model discover</code>.
-              </p>
-            </div>
+            </Card>
           </section>
         )}
 
         {screen === "routing" && (
-          <section className="grid">
-            <div className="card span2">
-              <h2>Model roles</h2>
-              <p className="muted">
-                Role defaults apply when an agent profile has no explicit model pin. Use a
-                stronger model for <code>planner</code>, a coding model for <code>coder</code>,
-                and so on.
-              </p>
-              <table>
-                <thead>
-                  <tr>
-                    <th>role</th>
-                    <th>configured</th>
-                    <th>effective model</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(rolesInfo?.known_roles ?? ["default", "planner", "thinking", "coder", "reviewer", "fast", "explorer", "debugger", "summarizer", "commit", "vision", "embedding"]).map((role) => {
-                    const current = rolesInfo?.roles?.[role] ?? "";
-                    return (
-                      <tr key={role}>
-                        <td>{role}</td>
-                        <td>
-                          <select
-                            value={current}
-                            onChange={(event) => void updateRoleModel(role, event.target.value)}
-                          >
-                            <option value="">auto</option>
-                            {models.map((item) => {
-                              const key = `${item.provider}/${item.id}`;
-                              return (
-                                <option key={key} value={key}>
-                                  {key}
-                                </option>
-                              );
-                            })}
-                          </select>
-                        </td>
-                        <td>{rolesInfo?.effective?.[role] ?? "auto routing"}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+          <section className="page">
+            <Card
+              title="Model for each kind of work"
+              description="Agents use these unless they have their own model below."
+             
+            >
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>Work</Table.Head>
+                    <Table.Head>Model</Table.Head>
+                    <Table.Head>In use now</Table.Head>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {(roles?.known_roles ?? []).map((role) => (
+                    <Table.Row key={role}>
+                      <Table.Cell>{sentence(role)}</Table.Cell>
+                      <Table.Cell>
+                        <Select
+                          size="sm"
+                          aria-label={`Model for ${role}`}
+                          value={roles?.roles[role] ?? ""}
+                          onValueChange={(value) =>
+                            void setBinding(`/v1/roles/${role}`, { model: value || null })
+                          }
+                          options={[{ value: "", label: "Automatic" }, ...modelOptions]}
+                        />
+                      </Table.Cell>
+                      <Table.Cell>{roles?.effective[role] ?? "Chosen per task"}</Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table>
+            </Card>
+            <Card title="Model for each agent">
+              <Table>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.Head>Agent</Table.Head>
+                    <Table.Head>Kind of work</Table.Head>
+                    <Table.Head>Model</Table.Head>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {Object.entries(roles?.profiles ?? {})
+                    .sort(([left], [right]) => left.localeCompare(right))
+                    .map(([name, info]) => (
+                      <Table.Row key={name}>
+                        <Table.Cell>{sentence(name)}</Table.Cell>
+                        <Table.Cell>
+                          <Select
+                            size="sm"
+                            aria-label={`Kind of work for ${name}`}
+                            value={info.role ?? ""}
+                            onValueChange={(role) =>
+                              void setBinding(`/v1/agents/${name}/model`, {
+                                model: info.model ?? null,
+                                role,
+                              })
+                            }
+                            options={[
+                              { value: "", label: "Automatic" },
+                              ...(roles?.known_roles ?? []).map((role) => ({
+                                value: role,
+                                label: sentence(role),
+                              })),
+                            ]}
+                          />
+                        </Table.Cell>
+                        <Table.Cell>
+                          <Select
+                            size="sm"
+                            aria-label={`Model for ${name}`}
+                            value={info.model ?? ""}
+                            onValueChange={(value) =>
+                              void setBinding(`/v1/agents/${name}/model`, { model: value || null })
+                            }
+                            options={[{ value: "", label: "Automatic" }, ...modelOptions]}
+                          />
+                        </Table.Cell>
+                      </Table.Row>
+                    ))}
+                </Table.Body>
+              </Table>
+            </Card>
+          </section>
+        )}
 
-            <div className="card span2">
-              <h2>Agent profiles</h2>
-              <p className="muted">
-                Each profile can pin its own model and logical role. A profile model overrides the
-                role default for runs by that agent.
-              </p>
-              <table>
-                <thead>
-                  <tr>
-                    <th>agent</th>
-                    <th>mode</th>
-                    <th>role</th>
-                    <th>pinned model</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(rolesInfo ? Object.keys(rolesInfo.profiles).sort() : profiles).map((name) => {
-                    const info = rolesInfo?.profiles?.[name];
-                    const agents = agentInfo[name];
-                    const pinned = info?.model ?? "";
-                    const role = info?.role ?? "";
-                    return (
-                      <tr key={name}>
-                        <td>{name}</td>
-                        <td className="muted">{info?.mode ?? agents?.mode ?? "autonomous"}</td>
-                        <td>
-                          <select
-                            value={role}
-                            onChange={(event) =>
-                              void updateAgentBinding(name, pinned, event.target.value)
-                            }
-                          >
-                            <option value="">auto</option>
-                            {(rolesInfo?.known_roles ?? []).map((item) => (
-                              <option key={item} value={item}>
-                                {item}
-                              </option>
-                            ))}
-                          </select>
-                        </td>
-                        <td>
-                          <select
-                            value={pinned}
-                            onChange={(event) =>
-                              void updateAgentBinding(name, event.target.value, undefined)
-                            }
-                          >
-                            <option value="">auto (role default)</option>
-                            {models.map((item) => {
-                              const key = `${item.provider}/${item.id}`;
-                              return (
-                                <option key={key} value={key}>
-                                  {key}
-                                </option>
-                              );
-                            })}
-                          </select>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+        {screen === "tools" && (
+          <section className="page">
+            <Card title={`${tools.length} built-in tools`}>
+              <List variant="divided">
+                {tools.map((tool) => (
+                  <List.Item key={tool.name}>
+                    <strong>{tool.name}</strong>
+                    <span className="sub">{tool.description}</span>
+                  </List.Item>
+                ))}
+              </List>
+            </Card>
+          </section>
+        )}
+
+        {screen === "catalog" && (
+          <section className="page columns">
+            <Card title="Agents">
+              <List variant="plain">
+                {profileNames.map((name) => (
+                  <List.Item
+                    key={name}
+                    trailing={<span className="sub">{agents[name].tools?.length ?? 0} tools</span>}
+                  >
+                    {sentence(name)}
+                  </List.Item>
+                ))}
+              </List>
+            </Card>
+            <Card title="Skills">
+              {skills.length === 0 && <Empty>No skills installed.</Empty>}
+              <List variant="plain">
+                {skills.map((skill) => (
+                  <List.Item key={skill.name}>
+                    <strong>{skill.name}</strong>
+                    <span className="sub clamp">{skill.description}</span>
+                  </List.Item>
+                ))}
+              </List>
+            </Card>
+            <Card title="MCP servers">
+              {mcpServers.length === 0 && <Empty>None added.</Empty>}
+              <List variant="plain">
+                {mcpServers.map((server) => (
+                  <List.Item
+                    key={server.name}
+                    trailing={
+                      <Badge size="sm" variant={server.enabled ? "success" : "neutral"}>
+                        {server.enabled ? "On" : "Off"}
+                      </Badge>
+                    }
+                  >
+                    <strong>{server.name}</strong>
+                    <span className="sub">{server.command || server.url}</span>
+                  </List.Item>
+                ))}
+              </List>
+            </Card>
+            <Card
+              title="Memory"
+              actions={
+                <SearchInput
+                  size="sm"
+                  aria-label="Search memory"
+                  placeholder="Search"
+                  value={memoryQuery}
+                  onValueChange={setMemoryQuery}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter") return;
+                    void attempt("memory", async () => {
+                      const query = new URLSearchParams({ limit: "50" });
+                      if (memoryQuery.trim()) query.set("query", memoryQuery.trim());
+                      setMemory(
+                        (await api<{ memory: MemoryRecord[] }>(connection, `/v1/memory?${query}`))
+                          .memory,
+                      );
+                    });
+                  }}
+                />
+              }
+            >
+              {memory.length === 0 && <Empty>Nothing remembered yet.</Empty>}
+              <List variant="plain">
+                {memory.map((record) => (
+                  <List.Item key={record.id} trailing={<Badge size="sm">{sentence(record.kind)}</Badge>}>
+                    {record.content}
+                  </List.Item>
+                ))}
+              </List>
+            </Card>
           </section>
         )}
 
         {screen === "settings" && (
-          <section className="card settings">
-            <h2>Local API connection</h2>
-            <p className="muted">
-              Run <code>tv serve</code>. The token is printed or stored at the
-              agent data directory as <code>server.token</code>. The desktop client
-              talks only to this loopback API; it has no filesystem or shell
-              capability of its own.
-            </p>
-            <label>
-              Base URL
-              <input
-                value={settings.base}
-                onChange={(event) => setSettings({ ...settings, base: event.target.value })}
-              />
-            </label>
-            <label>
-              Bearer token
-              <input
-                type="password"
-                value={settings.token}
-                onChange={(event) => setSettings({ ...settings, token: event.target.value })}
-              />
-            </label>
-            <div className="inline">
-              <button
-                className="primary"
-                onClick={() => void connect({ ...settings, base: settings.base.replace(/\/+$/, "") })}
-              >
-                connect
-              </button>
-              <button onClick={() => void pickProjectFolder()}>Open project folder…</button>
-              <button
-                onClick={() => {
-                  setWorkspace("");
-                  setRecentProjects([]);
-                  localStorage.removeItem(PROJECTS_KEY);
-                  void loadDiff();
-                }}
-              >
-                clear project
-              </button>
-            </div>
+          <section className="page narrow">
+            <Card
+              title="Connection"
+              description={
+                <>
+                  Start the agent with <code>tv serve</code>. This app only talks to the agent on this
+                  computer.
+                </>
+              }
+              footer={
+                <Button size="sm" loading={working === "connect"} onClick={() => void connect()}>
+                  Connect
+                </Button>
+              }
+            >
+              <div className="form one">
+                <FormField label="Address">
+                  <Input
+                    value={settings.base}
+                    onValueChange={(base) => setSettings({ ...settings, base })}
+                  />
+                </FormField>
+                <FormField label="Token" description="In server.token, in the agent's data folder.">
+                  <PasswordInput
+                    autoComplete="off"
+                    value={settings.token}
+                    onValueChange={(token) => setSettings({ ...settings, token })}
+                  />
+                </FormField>
+              </div>
+            </Card>
             {status && (
-              <dl className="connection-facts">
-                <dt>server</dt>
-                <dd>{connection.base}</dd>
-                <dt>version</dt>
-                <dd>{status.version}</dd>
-                <dt>project folder</dt>
-                <dd>{workspace || "server cwd"}</dd>
-                <dt>providers</dt>
-                <dd>{status.providers.map((item) => item.name).join(", ") || "none"}</dd>
-                <dt>roles</dt>
-                <dd>
-                  {rolesInfo
-                    ? Object.entries(rolesInfo.roles)
-                        .map(([role, model]) => `${role}=${model}`)
-                        .join(" · ") || "auto routing"
-                    : "—"}
-                </dd>
-              </dl>
+              <Card title="Agent">
+                <DescriptionList
+                  items={[
+                    { term: "Version", description: status.version },
+                    { term: "Address", description: connection.base },
+                    {
+                      term: "File changes",
+                      description: status.allow_writes ? "Allowed, after you approve" : "Read-only",
+                    },
+                  ]}
+                />
+              </Card>
             )}
-            <h2>Launch from any project</h2>
-            <p className="muted">From a local shell, open the terminal workspace directly in a project:</p>
-            <pre className="answer">{`tv .
-tv C:\path\to\project
-tv "implement authentication in this repo"`}</pre>
+            <Card
+              title="Recent projects"
+              actions={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!recentProjects.length && !workspace}
+                  onClick={() => {
+                    localStorage.removeItem(PROJECTS_KEY);
+                    setRecentProjects([]);
+                    setWorkspace("");
+                  }}
+                >
+                  Clear list
+                </Button>
+              }
+            >
+              <Empty>
+                {recentProjects.length
+                  ? recentProjects.map(baseName).join(", ")
+                  : "The list is empty."}
+              </Empty>
+            </Card>
           </section>
         )}
       </main>
-      {approvals.length > 0 && (
-        <div className="modal-backdrop">
-          <div className="approval-modal">
-            <h2>Approval required</h2>
-            {approvals.map((approval) => (
-              <div key={approval.id} className="approval-item">
-                <p>
-                  <span className={`badge ${approval.request.risk === "destructive" ? "bad" : "warn"}`}>
-                    {approval.request.tool} · {approval.request.risk}
-                  </span>{" "}
-                  {approval.request.summary}
-                </p>
-                {approval.request.command && (
-                  <pre className="answer">{approval.request.command}</pre>
+
+      <Modal
+        open={approvals.length > 0}
+        title="The agent asks for permission"
+        role="alertdialog"
+        closeOnOverlayClick={false}
+        closeOnEscape={false}
+        showClose={false}
+      >
+        <div className="approvals">
+          {approvals.map(({ id, request }) => (
+            <div key={id} className="approval">
+              <div className="run-facts">
+                <strong>{sentence(request.tool)}</strong>
+                {request.risk !== "normal" && (
+                  <Badge size="sm" variant={request.risk === "destructive" ? "danger" : "warning"}>
+                    {request.risk === "destructive" ? "Can destroy data" : "Check carefully"}
+                  </Badge>
                 )}
-                {approval.request.path && (
-                  <p className="muted">{approval.request.path}</p>
-                )}
-                <div className="inline">
-                  <button
-                    className="primary"
-                    onClick={() => void resolveApproval(approval.id, true)}
-                  >
-                    approve
-                  </button>
-                  <button
-                    className="danger"
-                    onClick={() => void resolveApproval(approval.id, false)}
-                  >
-                    deny
-                  </button>
-                  <span className="muted">waiting {approval.age_seconds}s</span>
-                </div>
               </div>
-            ))}
-          </div>
+              <pre className="output">{request.command || request.path || request.summary}</pre>
+              <div className="actions">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={working === id}
+                  onClick={() => void answerApproval(id, false)}
+                >
+                  Deny
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={working === id}
+                  onClick={() => void answerApproval(id, true)}
+                >
+                  Allow
+                </Button>
+              </div>
+            </div>
+          ))}
         </div>
-      )}
+      </Modal>
     </div>
   );
 }
 
-function stripEvent(event: ReplayEvent): Record<string, unknown> {
-  const clone: Record<string, unknown> = { ...event };
-  delete clone.seq;
-  delete clone.timestamp;
-  delete clone.type;
-  const text = JSON.stringify(clone);
-  return text.length > 260 ? { preview: `${text.slice(0, 260)}…` } : clone;
+function eventDetail(event: ReplayEvent): string {
+  const { event: detail = event } = (event.payload ?? {}) as { event?: Record<string, unknown> };
+  const text = Object.entries(detail)
+    .filter(([key]) => !["seq", "timestamp", "type", "id"].includes(key))
+    .map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
+    .join("\n");
+  return text.length > 400 ? `${text.slice(0, 400)}…` : text;
 }
 
-function lastUserTask(session: Session): string {
+function lastTask(session: Session): string {
   const message = [...session.messages].reverse().find((item) => item.role === "user");
   const text = (message?.content ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return "Untitled session";
   return text.length > 90 ? `${text.slice(0, 90)}…` : text;
 }

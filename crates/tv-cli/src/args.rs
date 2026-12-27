@@ -149,6 +149,11 @@ pub enum Command {
         #[arg(long)]
         suite: Option<PathBuf>,
     },
+    /// Let a folder's own .tv.toml and plugins run commands. Only for projects you wrote or reviewed.
+    Trust {
+        /// Folder to trust, with everything below it. Defaults to the current one.
+        path: Option<PathBuf>,
+    },
     /// Start the local API used by editor integrations.
     Serve {
         /// Permit workspace writes and shell tools through the API.

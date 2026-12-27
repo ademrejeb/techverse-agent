@@ -1146,7 +1146,8 @@ impl Tool for GitDiff {
     }
     async fn execute(&self, args: Value, context: &ToolContext) -> TvResult<ToolResult> {
         let mut command = tokio::process::Command::new("git");
-        command.arg("diff");
+        command.args(["-c", "core.fsmonitor=false", "diff"]);
+        command.args(["--no-ext-diff", "--no-textconv"]);
         if args.get("staged").and_then(Value::as_bool).unwrap_or(false) {
             command.arg("--staged");
         }
@@ -1172,7 +1173,10 @@ impl Tool for GitDiff {
 }
 
 async fn run_git(context: &ToolContext, args: &[&str]) -> TvResult<String> {
+    // These run without approval, so the repository's own Git config must not
+    // be able to start a program through them.
     let output = tokio::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .current_dir(&context.workspace)
         .output()
@@ -1234,7 +1238,13 @@ impl Tool for GitShow {
         if rev.starts_with('-') {
             return Err(TvError::Tool("git_show rev must not be an option".into()));
         }
-        let mut command = vec!["show", "--stat", "--patch"];
+        let mut command = vec![
+            "show",
+            "--stat",
+            "--patch",
+            "--no-ext-diff",
+            "--no-textconv",
+        ];
         let path = optional_string(&args, "path");
         command.push(rev.as_str());
         if let Some(path) = &path {
