@@ -40,6 +40,7 @@ import {
   Video,
   Wrench,
 } from "lucide-react";
+import icon from "./icon.svg";
 
 import {
   api,
@@ -192,17 +193,7 @@ function Empty({ children }: { children: ReactNode }) {
 }
 
 function Logo() {
-  return (
-    <svg viewBox="0 0 32 32" className="logo" aria-hidden="true">
-      <rect width="32" height="32" rx="8" fill="var(--ui-primary)" />
-      <path
-        d="M9 11h14M16 11v11"
-        stroke="var(--ui-primary-foreground)"
-        strokeWidth="3"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
+  return <img src={icon} alt="" className="logo" />;
 }
 
 export default function App() {
