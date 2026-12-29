@@ -492,7 +492,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <Logo />
-          TechVerse Agent
+          Rafik
         </div>
         <nav aria-label="Main">
           {(["Work", "Set up"] as const).map((group) => (

@@ -1,6 +1,6 @@
 {
   "name": "techverse-agent",
-  "displayName": "TechVerse Agent",
+  "displayName": "Rafik",
   "description": "Thin VS Code client for the local TechVerse Rust agent harness",
   "version": "0.1.0",
   "publisher": "techverse",
@@ -64,7 +64,7 @@
       }
     ],
     "configuration": {
-      "title": "TechVerse Agent",
+      "title": "Rafik",
       "properties": {
         "tv.executable": {
           "type": "string",

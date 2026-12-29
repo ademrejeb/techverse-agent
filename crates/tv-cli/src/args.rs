@@ -8,7 +8,7 @@ use tv_core::models::AgentMode;
 #[command(
     name = "tv",
     version,
-    about = "TechVerse agent: model-agnostic engineering agent harness",
+    about = "Rafik: model-agnostic engineering agent harness",
     long_about = "A local-first agent harness with provider routing, bounded context, tools, skills, memory and ecosystem adapters. Rust owns the runtime; models are replaceable."
 )]
 pub struct Cli {

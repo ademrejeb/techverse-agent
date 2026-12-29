@@ -209,7 +209,7 @@ impl ChatApp {
         };
         app.refresh_workspace_state();
         app.system(
-            "TechVerse Agent — interactive engineering session.\n\
+            "Rafik — interactive engineering session.\n\
              Type a task and press Enter. Use /help, Ctrl+K for the palette, or ? for keys.",
         );
         app
@@ -822,7 +822,7 @@ impl ChatApp {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut text = String::from("# TechVerse Agent transcript\n\n");
+        let mut text = String::from("# Rafik transcript\n\n");
         for message in &self.messages {
             let label = match message.role {
                 ChatRole::User => "you",
@@ -1761,7 +1761,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &ChatApp) {
     let lines = vec![
         Line::from(vec![
             Span::styled(
-                " ◆ TechVerse Agent ",
+                " ◆ Rafik ",
                 Style::default()
                     .fg(Color::Black)
                     .bg(Color::Cyan)
@@ -2152,7 +2152,7 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Clear, popup);
     let lines = vec![
         Line::from(Span::styled(
-            "TechVerse Agent — keys and commands",
+            "Rafik — keys and commands",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -2328,7 +2328,7 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             assert!(
-                rendered.contains("TechVerse"),
+                rendered.contains("Rafik"),
                 "header missing at {width}x{height}"
             );
             assert!(

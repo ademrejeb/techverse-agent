@@ -370,7 +370,7 @@ fn print_dashboard(config: &Config, paths: &Paths, json_output: bool) -> TvResul
             "integrations": integrations.statuses(),
         }));
     }
-    println!("TechVerse agent {}", tv_core::VERSION);
+    println!("Rafik {}", tv_core::VERSION);
     println!("config: {}", config.paths_display());
     println!(
         "profile: {} | providers: {} | models: {}",
@@ -812,7 +812,7 @@ fn doctor(config: &Config, paths: &Paths, json_output: bool) -> TvResult<i32> {
     if json_output {
         print_json(&checks)?;
     } else {
-        println!("TechVerse agent {}", tv_core::VERSION);
+        println!("Rafik {}", tv_core::VERSION);
         println!("config valid: {}", checks["config_valid"]);
         if let Some(error) = checks["config_error"].as_str() {
             println!("config error: {error}");
@@ -1399,7 +1399,7 @@ async fn chat_command(
     let mut selected_model: Option<String> = None;
     let mut mode: Option<AgentMode> = None;
     let mut last_context: Option<tv_core::models::ContextReport> = None;
-    println!("TechVerse agent chat. /help for commands, /exit to quit.");
+    println!("Rafik chat. /help for commands, /exit to quit.");
     loop {
         print!("\n> ");
         std::io::stdout().flush().ok();

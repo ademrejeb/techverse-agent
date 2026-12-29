@@ -192,7 +192,7 @@ pub async fn serve(
         .await
         .map_err(|error| TvError::Config(format!("cannot bind server to {address}: {error}")))?;
     info!("TV agent server listening on http://{address}");
-    println!("TechVerse agent API listening on http://{address}");
+    println!("Rafik API listening on http://{address}");
     axum::serve(listener, app)
         .await
         .map_err(|error| TvError::Config(format!("server failed: {error}")))

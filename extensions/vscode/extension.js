@@ -33,7 +33,7 @@ function runJson(args) {
 }
 
 function terminalFor(command) {
-  const terminal = vscode.window.createTerminal({ name: 'TechVerse Agent', cwd: workspaceCwd() });
+  const terminal = vscode.window.createTerminal({ name: 'Rafik', cwd: workspaceCwd() });
   terminal.show(true);
   terminal.sendText(command, true);
 }
